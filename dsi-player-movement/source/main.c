@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: CC0-1.0
 //
-// OOT-style player movement prototype for Nintendo DS/DSi.
+// OOT-style player prototype for Nintendo DS/DSi.
 //
-// Movement follows child Link's ground controls as documented by the ZeldaRET
-// decompilation (z_player.c / z_player_lib.c): the speed curve, acceleration,
-// turn rates, sharp-turn braking, walk/run animation blending and the roll.
-// It is an independent reimplementation; no game code or assets are included.
-// The optional Link model is generated locally (see README and link_model.h).
+// Player controls (player.c) and the camera (oot_camera.c) follow child
+// Link's behaviour as documented by the ZeldaRET decompilation. They are
+// independent reimplementations; no game code or assets are included. The
+// optional Link model and scene are generated locally (see README).
 
 #include <stdio.h>
 #include <math.h>
@@ -15,121 +14,17 @@
 #include "link_model.h"
 #include "scene.h"
 #include "oot_camera.h"
+#include "player.h"
 
-#define PI 3.14159265358979323846f
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
 #define HALF_TERRAIN (TERRAIN_SIZE * 0.5f)
 
-// ---- Units ------------------------------------------------------------------
-// Positions and speeds are kept in OOT world units, angles in OOT binary angles
-// (0x10000 = 360 degrees, yaw 0 faces +Z, positive turns towards +X).
-// Link's model is drawn at scale 0.01, so 1 world unit = 100 model units, and
-// model units are drawn as 4096 = 1.0 DS unit.
+// Positions are kept in OOT world units. Link's model is drawn at scale 0.01
+// (1 world unit = 100 model units) and model units are drawn as 4096 = 1.0
+// DS unit.
 #define OOT_TO_DS (100.0f / 4096.0f)
 #define HALF_TERRAIN_OOT (HALF_TERRAIN / OOT_TO_DS)
-
-// OOT runs its game logic at 20 Hz; this prototype updates every 60 Hz vblank,
-// so per-frame steps are applied in thirds.
-#define DT (1.0f / 3.0f)
-// Math_ScaledStepToS multiplies angle steps by R_UPDATE_RATE * 0.5 = 1.5.
-#define ANGLE_STEP_SCALE 1.5f
-
-// ---- Child Link, Kokiri boots (sBootData / Player_SetBootData) ----------------
-#define RUN_SPEED_LIMIT  5.5f   // R_RUN_SPEED_LIMIT 550
-#define MOVE_ACCEL       2.0f   // REG(19) 200
-#define MOVE_DECEL       1.5f   // func_8083DF68
-#define STOP_DECEL       8.0f   // R_DECELERATE_RATE 800
-#define TURN_STEP        2000   // REG(27)
-#define SHARP_TURN       0x6000 // func_8083C484: brake instead of turning
-#define WALK_RUN_SPEED   3.7f   // REG(48) 370: below this, pure walk animation
-#define RUN_BLEND_RATE   0.8f   // REG(37) 800
-#define PHASE_BASE       0.5f   // REG(35) 500
-#define PHASE_PER_SPEED  0.4f   // REG(36) 400 / REG(38) 400
-#define ROLL_ANIM_SPEED  1.25f  // Player_SetupRoll
-#define ROLL_END_FRAME   20.0f  // Player_Action_Roll returns to running here
-#define ROLL_MIN_SPEED   3.0f
-#define WALK_ANIM_FRAMES 29.0f
-#define RUN_ANIM_FRAMES  20.0f
-
-// The D-pad has no analog tilt: it acts as a full stick tilt (60), and holding
-// Y acts as a partial tilt so Link walks.
-#define STICK_FULL 60.0f
-#define STICK_WALK 45.0f
-
-// ---- Scene collision (when a converted scene is present) ----------------------
-#define GRAVITY        -1.0f    // REG(68) -100: per 20 Hz frame
-#define MAX_FALL_SPEED -20.0f
-#define STEP_UP         30.0f   // floors up to this far above Link are walked onto
-#define SNAP_DOWN       30.0f   // while grounded, follow floors this far below
-#define WALL_RADIUS     15.0f
-#define WALL_HEIGHT     22.0f   // height above the feet where walls are tested
-
-// Crossfade length when switching between idle, moving and rolling.
-#define MORPH_VBLANKS 12
-
-typedef enum { STATE_GROUND, STATE_ROLL } PlayerState;
-typedef enum { POSE_WAIT, POSE_MOVE, POSE_ROLL } PoseKind;
-
-typedef struct {
-    float x, y, z;     // world units
-    float vel_y;       // world units per 20 Hz frame
-    int grounded;
-    float speed;       // world units per 20 Hz frame
-    s16 yaw;           // movement direction (Player::yaw)
-    s16 shape_yaw;     // facing direction (actor.shape.rot.y)
-    PlayerState state;
-    float roll_frame;
-    float phase;       // walk/run cycle position in walk frames (Player::unk_868)
-    float idle_frame;
-
-    PoseKind pose_kind;
-    int morph;         // vblanks of crossfade left
-    s16 morph_from[LINK_ANIM_STRIDE];
-    s16 pose[LINK_ANIM_STRIDE];
-    SkeletonPose rig;  // placeholder rig pose when no model is available
-
-    LinkBlink blink;
-    int blink_face;
-    int vblank;        // counts 60 Hz updates, for 20 Hz timers
-} Player;
-
-
-// ---- OOT-style helpers ------------------------------------------------------
-
-static float step_to(float value, float target, float step)
-{
-    if (value < target) return (value + step > target) ? target : value + step;
-    return (value - step < target) ? target : value - step;
-}
-
-// Math_AsymStepToF: different step sizes towards a higher or lower target.
-static float asym_step_to(float value, float target, float incr, float decr)
-{
-    return step_to(value, target, target >= value ? incr : decr);
-}
-
-// Math_ScaledStepToS (the 1.5 update scale is applied by the caller).
-static s16 step_angle(s16 value, s16 target, int step)
-{
-    const s16 diff = (s16)(target - value);
-    if (diff > step) return value + step;
-    if (diff < -step) return value - step;
-    return target;
-}
-
-static float angle_to_rad(s16 a) { return a * (2.0f * PI / 65536.0f); }
-static s16 atan2_angle(float x, float z) { return (s16)(atan2f(x, z) * (65536.0f / (2.0f * PI))); }
-
-// Player_CalcSpeedAndYawFromControlStick, SPEED_MODE_CURVED.
-static float speed_from_stick(float magnitude)
-{
-    float m = magnitude - 20.0f;
-    if (m < 0.0f) return 0.0f;
-    const float t = 1.0f - cosf(angle_to_rad((s16)(m * 450.0f)));
-    float speed = (t * t * 30.0f + 7.0f) * 0.14f;
-    return speed > RUN_SPEED_LIMIT ? RUN_SPEED_LIMIT : speed;
-}
 
 // ---- Drawing ----------------------------------------------------------------
 
@@ -222,179 +117,35 @@ static void draw_placeholder(const Player *p)
 static void draw_link(const Player *p)
 {
     glPushMatrix();
-    glTranslatef(p->x * OOT_TO_DS, p->y * OOT_TO_DS, p->z * OOT_TO_DS);
+    glTranslatef(p->x * OOT_TO_DS, (p->y + p->y_visual) * OOT_TO_DS, p->z * OOT_TO_DS);
     glRotateYi(p->shape_yaw >> 1); // libnds uses 32768 units per circle
     int eyes, mouth;
     link_model_face(p->pose, p->blink_face, &eyes, &mouth);
-    link_model_draw(p->pose, eyes, mouth);
+    link_model_draw(p->pose, eyes, mouth, player_link_groups(p), p->child_root_adjust);
     glPopMatrix(1);
 }
 
-// ---- Player update ----------------------------------------------------------
-
-static void set_pose_kind(Player *p, PoseKind kind)
+#ifdef AUTOPLAY_TEST
+// Scripted input for emulator screenshots.
+//   make DEFINES=-DAUTOPLAY_TEST     stand 1 s, run up 3 s, run right 1.5 s, stand
+//   make DEFINES=-DAUTOPLAY_TEST=2   (Kokiri Forest) start at Link's house ladder,
+//                                     climb it, slash twice, then Z-target strafe
+//   make DEFINES=-DAUTOPLAY_TEST=3   slash and combo every 2 s
+static void autoplay(int frame, u16 *held, u16 *down)
 {
-    if (kind == p->pose_kind) return;
-    for (int i = 0; i < LINK_ANIM_STRIDE; i++) p->morph_from[i] = p->pose[i];
-    p->morph = MORPH_VBLANKS;
-    p->pose_kind = kind;
+    *down = 0;
+#if AUTOPLAY_TEST == 2
+    *held = frame <= 560 ? KEY_UP : (frame >= 700 && frame < 800) ? (KEY_L | KEY_LEFT) : 0;
+    if (frame == 600 || frame == 615) *down = KEY_B;
+#elif AUTOPLAY_TEST == 3
+    // sword: slash and combo at 2 s, then again every 2 s
+    *held = 0;
+    if (frame % 120 == 0 || frame % 120 == 14) *down = KEY_B;
+#else
+    *held = frame > 60 && frame <= 240 ? KEY_UP : frame > 240 && frame <= 330 ? KEY_RIGHT : 0;
+#endif
 }
-
-static int frame_fx(float frame) { return (int)(frame * 256.0f); }
-
-static void update_pose(Player *p)
-{
-    s16 target[LINK_ANIM_STRIDE];
-
-    if (p->pose_kind == POSE_ROLL) {
-        link_model_sample(LINK_ANIM_ROLL, frame_fx(p->roll_frame), target);
-    } else if (p->pose_kind == POSE_MOVE) {
-        // func_80841EE4: walk and run share one phase; the run animation is
-        // read at phase * 20/29 and weighted in above WALK_RUN_SPEED.
-        s16 run[LINK_ANIM_STRIDE];
-        link_model_sample(LINK_ANIM_WALK, frame_fx(p->phase), target);
-        link_model_sample(LINK_ANIM_RUN, frame_fx(p->phase * (RUN_ANIM_FRAMES / WALK_ANIM_FRAMES)), run);
-        float w = RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED);
-        if (w > 0.0f) link_model_blend(target, run, w >= 1.0f ? 256 : (int)(w * 256.0f), target);
-    } else {
-        link_model_sample(LINK_ANIM_WAIT, frame_fx(p->idle_frame), target);
-    }
-
-    if (p->morph > 0) {
-        p->morph--;
-        link_model_blend(target, p->morph_from, (p->morph * 256) / MORPH_VBLANKS, p->pose);
-    } else {
-        for (int i = 0; i < LINK_ANIM_STRIDE; i++) p->pose[i] = target[i];
-    }
-}
-
-// Walls, floors and gravity against the converted scene's collision mesh.
-static void update_scene_collision(Player *p, float old_x, float old_z)
-{
-    scene_push_walls(&p->x, &p->z, p->y + WALL_HEIGHT, WALL_RADIUS);
-
-    float floor_y;
-    if (!scene_floor_height(p->x, p->z, p->y + STEP_UP, &floor_y)) {
-        // No floor here (outside the collision mesh): stay where we were.
-        p->x = old_x;
-        p->z = old_z;
-        if (!scene_floor_height(p->x, p->z, p->y + STEP_UP, &floor_y))
-            return;
-    }
-
-    if (p->grounded && floor_y >= p->y - SNAP_DOWN) {
-        p->y = floor_y;            // walk up and down slopes and steps
-        p->vel_y = 0.0f;
-        return;
-    }
-    // Falling (e.g. off a ledge): Actor_UpdateVelocity with gravity.
-    p->grounded = 0;
-    p->vel_y += GRAVITY * DT;
-    if (p->vel_y < MAX_FALL_SPEED) p->vel_y = MAX_FALL_SPEED;
-    p->y += p->vel_y * DT;
-    if (p->y <= floor_y) {
-        p->y = floor_y;
-        p->vel_y = 0.0f;
-        p->grounded = 1;
-    }
-}
-
-static void update_player(Player *p, s16 cam_yaw, uint16_t held, uint16_t down)
-{
-    // D-pad direction relative to the camera, like the control stick.
-    int dx = 0, dy = 0;
-    if (held & KEY_LEFT)  dx -= 1;
-    if (held & KEY_RIGHT) dx += 1;
-    if (held & KEY_UP)    dy += 1;
-    if (held & KEY_DOWN)  dy -= 1;
-    const int has_input = dx != 0 || dy != 0;
-
-    // Looking along +Z, screen-right is -X, hence -dx.
-    const s16 yaw_target = cam_yaw + atan2_angle((float)-dx, (float)dy);
-    const float speed_target = has_input ? speed_from_stick((held & KEY_Y) ? STICK_WALK : STICK_FULL) : 0.0f;
-    const int turn = (int)(TURN_STEP * ANGLE_STEP_SCALE * DT);
-
-    if (p->state == STATE_ROLL) {
-        // Player_Action_Roll: keep rolling in the facing direction at 1.5x the
-        // stick speed (at least 3.0) until frame 20 of the animation.
-        p->roll_frame += ROLL_ANIM_SPEED * DT;
-        float roll_speed = speed_target * 1.5f;
-        const s16 diff = (s16)(yaw_target - p->shape_yaw);
-        if (roll_speed < ROLL_MIN_SPEED || !has_input || diff > 0x2000 || diff < -0x2000)
-            roll_speed = ROLL_MIN_SPEED;
-        p->speed = asym_step_to(p->speed, roll_speed, MOVE_ACCEL * DT, MOVE_DECEL * DT);
-        p->yaw = step_angle(p->yaw, p->shape_yaw, turn);
-        if (p->roll_frame >= ROLL_END_FRAME) {
-            p->state = STATE_GROUND;
-            set_pose_kind(p, POSE_MOVE);
-        }
-    } else if ((down & KEY_A) && has_input) {
-        // Player_TryRoll: A with the stick held starts a roll.
-        p->state = STATE_ROLL;
-        p->roll_frame = 0.0f;
-        if (p->speed == 0.0f) p->yaw = p->shape_yaw = yaw_target;
-        set_pose_kind(p, POSE_ROLL);
-    } else if (!has_input) {
-        // Player_DecelerateToZero: stops almost at once.
-        p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
-    } else if (p->speed == 0.0f) {
-        // Player_Action_TurnInPlace: from standing, face the input at once.
-        p->yaw = p->shape_yaw = yaw_target;
-        p->speed = asym_step_to(p->speed, speed_target, MOVE_ACCEL * DT, MOVE_DECEL * DT);
-    } else {
-        const s16 diff = (s16)(p->yaw - yaw_target);
-        if (diff > SHARP_TURN || diff < -SHARP_TURN) {
-            // func_8083C484: reversing direction brakes to a stop first.
-            p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
-            if (p->speed == 0.0f) p->yaw = p->shape_yaw = yaw_target;
-        } else {
-            // func_8083DF68: accelerate and turn towards the stick.
-            p->speed = asym_step_to(p->speed, speed_target, MOVE_ACCEL * DT, MOVE_DECEL * DT);
-            p->yaw = step_angle(p->yaw, yaw_target, turn);
-        }
-    }
-
-    // The visible facing follows the movement direction (2000 per frame).
-    p->shape_yaw = step_angle(p->shape_yaw, p->yaw, turn);
-
-    // Actor_UpdateVelocity / Actor_UpdatePos.
-    const float old_x = p->x, old_z = p->z;
-    p->x += sinf(angle_to_rad(p->yaw)) * p->speed * DT;
-    p->z += cosf(angle_to_rad(p->yaw)) * p->speed * DT;
-    if (scene_available()) {
-        update_scene_collision(p, old_x, old_z);
-    } else {
-        const float limit = HALF_TERRAIN_OOT - 20.0f;
-        if (p->x < -limit) p->x = -limit;
-        if (p->x >  limit) p->x =  limit;
-        if (p->z < -limit) p->z = -limit;
-        if (p->z >  limit) p->z =  limit;
-    }
-
-    // Blinking runs on OOT's 20 Hz frame clock.
-    if (++p->vblank % 3 == 0)
-        p->blink_face = link_blink_update(&p->blink);
-
-    // Animation timing.
-    if (p->state == STATE_GROUND) {
-        if (p->speed > 0.0f) {
-            // func_8084029C: phase speed grows with movement speed.
-            float rate = PHASE_BASE + PHASE_PER_SPEED * p->speed;
-            if (p->speed > WALK_RUN_SPEED && RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED) >= 1.0f)
-                rate = 1.2f + PHASE_PER_SPEED * (p->speed - WALK_RUN_SPEED);
-            p->phase += rate * ANGLE_STEP_SCALE * DT;
-            while (p->phase >= WALK_ANIM_FRAMES) p->phase -= WALK_ANIM_FRAMES;
-            set_pose_kind(p, POSE_MOVE);
-        } else {
-            p->idle_frame += DT;
-            if (p->idle_frame >= link_model_anim_frames(LINK_ANIM_WAIT)) p->idle_frame = 0.0f;
-            set_pose_kind(p, POSE_WAIT);
-        }
-    }
-    update_pose(p);
-
-    skeleton_build_walk_pose(&p->rig, p->phase * (2.0f * PI / WALK_ANIM_FRAMES), p->speed > 0.0f);
-}
+#endif
 
 int main(void)
 {
@@ -403,7 +154,7 @@ int main(void)
     glInit();
     glEnable(GL_ANTIALIAS);
     // Textures live in VRAM banks A and B (256 KiB): Link needs ~54 KiB and
-    // Kokiri Forest ~136 KiB.
+    // Kokiri Forest ~110 KiB.
     vramSetBankA(VRAM_A_TEXTURE);
     vramSetBankB(VRAM_B_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE); // palettes for A5I3 textures
@@ -420,27 +171,27 @@ int main(void)
     gluPerspective(60.0f, 256.0f / 192.0f, 0.1f, 145.0f);
     glMatrixMode(GL_MODELVIEW);
 
-    Player player = { 0 };
-    player.z = 100.0f;
-    player.shape_yaw = player.yaw = (s16)0x8000; // facing away from the camera
-    player.pose_kind = POSE_WAIT;
-    update_pose(&player);
-    OotCamera cam;
     const int use_link = link_model_available();
     const int use_scene = scene_available();
-    player.grounded = 1;
+    Player player;
+    float sx = 0.0f, sy = 0.0f, sz = 100.0f;
+    s16 syaw = (s16)0x8000;                  // facing away from the camera
     if (use_scene) {
-        scene_spawn(&player.x, &player.y, &player.z, &player.yaw);
-        player.shape_yaw = player.yaw;
+        scene_spawn(&sx, &sy, &sz, &syaw);
         float floor_y;
-        if (scene_floor_height(player.x, player.z, player.y + STEP_UP, &floor_y))
-            player.y = floor_y;
+        if (scene_floor_height(sx, sz, sy + 18.0f, &floor_y))
+            sy = floor_y;
         u8 ar, ag, ab;
         scene_ambient(&ar, &ag, &ab);
         link_model_set_ambient(ar, ag, ab);
-        glClearColor(scene_sky_color() & 31, (scene_sky_color() >> 5) & 31,
-                     (scene_sky_color() >> 10) & 31, 31);
+        const rgb sky = scene_sky_color();
+        glClearColor(sky & 31, (sky >> 5) & 31, (sky >> 10) & 31, 31);
     }
+#if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 2
+    if (use_scene) { sx = -29.0f; sy = -80.0f; sz = 964.0f; syaw = 0; }  // facing Link's house ladder
+#endif
+    player_init(&player, sx, sy, sz, syaw);
+    OotCamera cam;
     oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
     int sim_step = 0;        // 60 Hz simulation steps; the camera runs on every third (20 Hz)
     int camera_recenter = 0; // L pressed since the last camera update
@@ -453,15 +204,14 @@ int main(void)
     u32 phase_us[4] = { 0 }; // update, text, scene, Link
 
     // The help text never changes: print it once. Only the status lines below
-    // it are rewritten, a few times a second and with integer formatting
-    // (clearing and reprinting everything each frame cost ~6 ms on a DS).
+    // it are rewritten, a few times a second and with integer formatting.
     consoleClear();
     printf("OOT DSi - PLAYER TEST\n");
     printf("--------------------------------");
-    printf("D-PAD: move (camera-relative)\n");
-    printf("Y + D-PAD: walk\n");
-    printf("A while moving: roll\n");
-    printf("L: center camera\n");
+    printf("D-PAD move  Y+D-PAD walk\n");
+    printf("A: roll (moving) / climb ledge\n");
+    printf("B: sword (press again: combo)\n");
+    printf("L: Z-target (hold) / center cam\n");
     printf("START: exit\n");
     int frame_counter = 0;
 
@@ -471,16 +221,11 @@ int main(void)
         frame_us = timerTicks2usec(now - frame_start);
         frame_start = now;
         scanKeys();
-        uint16_t held = keysHeld();
-        uint16_t down = keysDown();
+        u16 held = keysHeld();
+        u16 down = keysDown();
 #ifdef AUTOPLAY_TEST
-        // Scripted input for emulator screenshots (make DEFINES=-DAUTOPLAY_TEST):
-        // stand for 1 s, run up for 3 s, run right for 1.5 s, then stand.
         static int autoplay_frame;
-        autoplay_frame++;
-        held = autoplay_frame > 60 && autoplay_frame <= 240 ? KEY_UP
-             : autoplay_frame > 240 && autoplay_frame <= 330 ? KEY_RIGHT : 0;
-        down = 0;
+        autoplay(++autoplay_frame, &held, &down);
 #endif
         if (held & KEY_START) break;
 
@@ -491,10 +236,13 @@ int main(void)
         if (steps > 4) steps = 4;
         if (down & KEY_L) camera_recenter = 1;
         for (int i = 0; i < steps; i++) {
-            update_player(&player, oot_camera_input_yaw(&cam), held, i == 0 ? down : 0);
-            // OOT's camera runs once per 20 Hz game frame.
+            player_update(&player, oot_camera_input_yaw(&cam), held, i == 0 ? down : 0,
+                          use_scene, HALF_TERRAIN_OOT - 20.0f);
+            // OOT's camera runs once per 20 Hz game frame. While Z-targeting
+            // it stays behind Link.
             if (++sim_step % 3 == 0) {
-                oot_camera_update(&cam, player.x, player.y, player.z, player.shape_yaw, camera_recenter);
+                oot_camera_update(&cam, player.x, player.y, player.z, player.shape_yaw,
+                                  camera_recenter || player.parallel);
                 camera_recenter = 0;
             }
         }
@@ -518,11 +266,10 @@ int main(void)
             STATUS(12, "Polygons %d / 2048", polygons);
             STATUS(13, "Vertices %d / 6144", vertices);
             if (use_link)
-                STATUS(14, "%s %s", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
-                       player.state == STATE_ROLL ? "roll" : player.speed == 0.0f ? "wait"
-                       : player.speed > WALK_RUN_SPEED ? "run" : "walk");
+                STATUS(14, "%s: %s", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
+                       player_state_name(&player));
             else
-                STATUS(14, "Placeholder (no Link model)");
+                STATUS(14, "Placeholder: %s", player_state_name(&player));
             STATUS(15, "ms x10 upd %d txt %d scn %d lnk %d", (int)(phase_us[0] / 100),
                    (int)(phase_us[1] / 100), (int)(phase_us[2] / 100), (int)(phase_us[3] / 100));
 #undef STATUS
@@ -556,13 +303,13 @@ int main(void)
             draw_link(&player);
         else
             draw_placeholder(&player);
-        // Polygon/vertex RAM use this frame (the DS caps them at 2048/6144).
         const u32 t_end = cpuGetTiming();
         work_us = timerTicks2usec(t_end - frame_start);
         phase_us[0] = timerTicks2usec(t_update - frame_start);
         phase_us[1] = timerTicks2usec(t_text - t_update);
         phase_us[2] = timerTicks2usec(t_scene - t_text);
         phase_us[3] = timerTicks2usec(t_end - t_scene);
+        // Polygon/vertex RAM use this frame (the DS caps them at 2048/6144).
         glGetInt(GL_GET_POLYGON_RAM_COUNT, &polygons);
         glGetInt(GL_GET_VERTEX_RAM_COUNT, &vertices);
         // W-buffering gives better depth precision for this 3D scene.

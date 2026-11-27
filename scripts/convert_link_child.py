@@ -53,7 +53,35 @@ DS_WRAP_S, DS_WRAP_T, DS_FLIP_S, DS_FLIP_T = 1 << 16, 1 << 17, 1 << 18, 1 << 19
 
 ANIM_DIR = "assets/misc/link_animetion"
 ANIM_STRIDE = 22 * 3 + 1  # root translation + 21 limb rotations + face index
-DEFAULT_ANIMS = ("wait", "walk", "run", "landing_roll")
+# Exported animations, in the order of the LINK_ANIM_* enum in link_model.h.
+DEFAULT_ANIMS = (
+    "link_normal_wait", "link_normal_walk", "link_normal_run", "link_normal_landing_roll",
+    # jumping and falling
+    "link_normal_run_jump", "link_normal_jump", "link_normal_fall", "link_normal_landing",
+    "link_normal_short_landing",
+    # ledges
+    "link_normal_100step_up", "link_normal_150step_up", "link_normal_250jump_start",
+    "link_normal_jump_climb_hold", "link_normal_jump_climb_up",
+    # ladders (child versions) and vines
+    "clink_normal_climb_startA", "clink_normal_climb_upL", "clink_normal_climb_upR",
+    "clink_normal_climb_endAL", "clink_normal_climb_endBR",
+    "link_normal_Fclimb_startA", "link_normal_Fclimb_upL", "link_normal_Fclimb_upR",
+    "link_normal_Fclimb_sideL", "link_normal_Fclimb_sideR",
+    # Z-targeting with nothing targeted
+    "link_normal_side_walk", "link_normal_back_walk",
+    # Kokiri Sword
+    "link_fighter_normal_kiru", "link_fighter_normal_kiru_end",
+    "link_fighter_normal_kiru_finsh", "link_fighter_normal_kiru_finsh_end",
+)
+
+# Display groups (LinkBatch.group): the DS draws group 0 always and chooses
+# one of each pair below, as Player does by swapping limb display lists.
+GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_LEFT_FIST_SWORD, GROUP_BACK_SWORD, GROUP_BACK_EMPTY = range(5)
+LIMB_GROUPS = {"gLinkChildLeftHandLimb": GROUP_LEFT_HAND, "gLinkChildBackLimb": GROUP_BACK_SWORD}
+EXTRA_DLS = [  # (limb, display list, group): the sword drawn
+    ("gLinkChildLeftHandLimb", "gLinkChildLeftFistAndKokiriSword%sDL", GROUP_LEFT_FIST_SWORD),
+    ("gLinkChildBackLimb", "gLinkChildBackKokiriSheath%sDL", GROUP_BACK_EMPTY),
+]
 # Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
 # scales the root translation by 0.64 so his feet reach the ground.
 CHILD_ROOT_SCALE = 0.64
@@ -219,6 +247,7 @@ class Converter:
         self.material_info = []  # (rgb floats, lit, texture index, ds flags, description)
         self.tris = []           # (material, [vertex dict]*3)
         self.warnings = set()
+        self.group = GROUP_ALWAYS
 
     # -- assets ------------------------------------------------------------
     def vertices(self, name):
@@ -325,7 +354,7 @@ class Converter:
                         v["u"] = (v["s"] / 32.0) * shift_factor(state["shift_s"]) - state["uls"] / 4.0
                         v["v"] = (v["t"] / 32.0) * shift_factor(state["shift_t"]) - state["ult"] / 4.0
                         verts.append(v)
-                    self.tris.append((mat, verts))
+                    self.tris.append((mat, verts, self.group))
             elif macro in ("gsDPLoadTextureBlock", "gsDPLoadTextureBlock_4b"):
                 src = args[0]
                 if src.startswith("0x"):
@@ -453,9 +482,20 @@ def build(root, lod):
                  "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
                  "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0}
         before = len(conv.tris)
+        conv.group = LIMB_GROUPS.get(limb["name"], GROUP_ALWAYS)
         conv.run_dl(dl, limb["mtx"], state)
         limb["tri_count"] = len(conv.tris) - before
-    for _, verts in conv.tris:
+    # Alternative limb display lists (sword drawn), drawn with the same matrix.
+    by_name = {l["name"]: l for l in limbs}
+    for limb_name, dl_pattern, group in EXTRA_DLS:
+        state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
+                 "prim": (255, 255, 255), "env": DEFAULT_ENV, "lit": True, "texgen": False,
+                 "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
+                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0}
+        conv.group = group
+        conv.run_dl(dl_pattern % ("Near" if lod == "near" else "Far"), by_name[limb_name]["mtx"], state)
+    conv.group = GROUP_ALWAYS
+    for _, verts, _g in conv.tris:
         for v in verts:
             if not 0 <= v["mtx"] < dl_count:
                 raise SystemExit("vertex matrix %d out of range" % v["mtx"])
@@ -474,7 +514,7 @@ def build(root, lod):
 def load_animation(root, short):
     """Player animations: per frame, root translation then 21 limb rotations
     (s16 binary angles, 0x10000 = 360 degrees), then one face/eye value."""
-    name = "gPlayerAnim_link_normal_%s_Data" % short
+    name = "gPlayerAnim_%s_Data" % short
     text = read_inc(root / ANIM_DIR / (name + ".inc.c"))
     vals = [num(m) for m in re.findall(r"^\s*(-?0x[0-9A-Fa-f]+|-?\d+),", text, re.M)]
     if not vals or len(vals) % ANIM_STRIDE:
@@ -506,12 +546,13 @@ def ds_pixel(r, g, b):
 
 def write_header(path, limbs, conv, dl_count, lod, version, anims):
     batches = {}
-    for mat, verts in conv.tris:
-        batches.setdefault(mat, []).append(verts)
+    for mat, verts, group in conv.tris:
+        batches.setdefault((mat, group), []).append(verts)
     vtx_lines, batch_lines = [], []
     first = 0
-    for mat in sorted(batches):
-        tris = batches[mat]
+    for key in sorted(batches, key=lambda k: (k[1], k[0])):
+        mat, group = key
+        tris = batches[key]
         rgb, lit, tex, flags, desc, slot = conv.material_info[mat]
         for verts in tris:
             for v in verts:
@@ -522,9 +563,9 @@ def write_header(path, limbs, conv, dl_count, lod, version, anims):
                 vtx_lines.append("    {%d, %d, %d, %d, %d, %d, %d, %d, %d}," % (
                     v["pos"][0], v["pos"][1], v["pos"][2], a, b, c, u, t, v["mtx"]))
         count = len(tris) * 3
-        batch_lines.append("    {%3d, %3d, %3d, %d, %2d, %d, 0x%05X, %5d, %5d}, // %s" % (
+        batch_lines.append("    {%3d, %3d, %3d, %d, %2d, %d, 0x%05X, %5d, %5d, %d}, // %s" % (
             round(rgb[0] * 255), round(rgb[1] * 255), round(rgb[2] * 255),
-            1 if lit else 0, tex, slot, flags, first, count, desc))
+            1 if lit else 0, tex, slot, flags, first, count, group, desc))
         first += count
     limb_lines = []
     for i, l in enumerate(limbs):
@@ -579,7 +620,7 @@ static const LinkTexture link_child_textures[LINK_CHILD_TEXTURE_COUNT] = {
 
 static const LinkBatch link_child_batches[LINK_CHILD_BATCH_COUNT] = {
     // r, g, b, lit, texture (-1 = none), face slot (1 eyes, 2 mouth), DS wrap/flip bits,
-    // first vertex, vertex count
+    // first vertex, vertex count, display group
 %s
 };
 
@@ -667,8 +708,8 @@ def sample_texture(t, flags, u, v):
 def write_preview(path, limbs, conv, anims, textured=True):
     by_name = {a["name"]: a for a in anims}
     # (animation, frame, camera yaw)
-    panels = [("wait", 0, 0.0), ("wait", 0, math.pi / 2), ("wait", 0, math.pi)]
-    for name in ("walk", "run", "landing_roll"):
+    panels = [("link_normal_wait", 0, 0.0), ("link_normal_wait", 0, math.pi / 2), ("link_normal_wait", 0, math.pi)]
+    for name in ("link_normal_walk", "link_normal_run", "link_normal_landing_roll"):
         if name in by_name:
             panels.append((name, 0, math.pi / 2))
             panels.append((name, by_name[name]["frames"] // 2, math.pi / 2))
@@ -676,7 +717,9 @@ def write_preview(path, limbs, conv, anims, textured=True):
     for name, frame, yaw in panels:
         mats = pose_matrices(limbs, by_name.get(name), frame)
         tris = []
-        for mat, verts in conv.tris:
+        for mat, verts, group in conv.tris:
+            if group not in (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_BACK_SWORD):
+                continue
             pts = []
             for v in verts:
                 M = mats[v["mtx"]]

@@ -153,15 +153,19 @@ static inline int to_nds_angle(s16 a) { return a >> 1; }
 // to its parent. The root limb's position comes from the animation. Instead of
 // drawing per limb, each limb's final matrix is stored in a hardware stack
 // slot so the skinned mesh can pick matrices per vertex afterwards.
+static int root_adjust = 1;
+
 static void build_limb_matrices(int limb, const s16 *pose)
 {
     while (limb != LIMB_DONE) {
         const LinkLimb *l = &link_child_limbs[limb];
         glPushMatrix();
-        if (limb == 0)
+        if (limb == 0 && root_adjust)
             // Child Link shares adult animations; the game scales the root
             // translation by 0.64 (Player_OverrideLimbDrawGameplayCommon).
             glTranslatef32((pose[0] * 41) >> 6, (pose[1] * 41) >> 6, (pose[2] * 41) >> 6);
+        else if (limb == 0)
+            glTranslatef32(pose[0], pose[1], pose[2]);
         else
             glTranslatef32(l->x, l->y, l->z);
         const s16 *rot = &pose[3 + limb * 3];
@@ -184,13 +188,26 @@ static inline u32 pack_normal(int x, int y, int z)
            ((u32)((z * 4) & 0x3FF) << 20);
 }
 
-void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth)
+void link_model_anim_root(int anim, int frame, s16 root[3])
+{
+    const LinkAnim *a = &link_child_anims[anim];
+    if (frame < 0) frame = 0;
+    if (frame >= a->frames) frame = a->frames - 1;
+    const s16 *p = a->data + frame * LINK_ANIM_STRIDE;
+    root[0] = p[0]; root[1] = p[1]; root[2] = p[2];
+}
+
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
+                     int child_root_adjust)
 {
     glPushMatrix();
+    root_adjust = child_root_adjust;
     build_limb_matrices(0, pose);
 
     for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
         const LinkBatch *batch = &link_child_batches[b];
+        if (!(groups & (1u << batch->group)))
+            continue;
         const rgb diffuse = RGB15(batch->r >> 3, batch->g >> 3, batch->b >> 3);
         const int textured = batch->texture >= 0;
         if (textured) {
@@ -231,9 +248,15 @@ void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
     (void)anim; (void)frame_fx;
     for (int i = 0; i < LINK_ANIM_STRIDE; i++) pose[i] = 0;
 }
-void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth)
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
+                     int child_root_adjust)
 {
-    (void)pose; (void)eyes; (void)mouth;
+    (void)pose; (void)eyes; (void)mouth; (void)groups; (void)child_root_adjust;
+}
+void link_model_anim_root(int anim, int frame, s16 root[3])
+{
+    (void)anim; (void)frame;
+    root[0] = root[1] = root[2] = 0;
 }
 
 #endif

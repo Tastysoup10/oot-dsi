@@ -4,37 +4,37 @@ Player-controller and animation prototype for the native DSi Ocarina of Time por
 
 ## Controls
 
-The controls follow child Link's ground controls in Ocarina of Time:
+The controls follow child Link's controls in Ocarina of Time:
 
-- D-pad: move relative to the camera (8 directions). The D-pad counts as a full stick tilt, so Link runs.
-- Y + D-pad: walk (stands in for a partial stick tilt)
-- A while moving: roll
-- L: centre the camera behind Link (like Z-targeting with nothing to target)
-- START: exit
+| Input | Action |
+|---|---|
+| D-pad | Move relative to the camera (8 directions; the D-pad counts as a full stick tilt, so Link runs) |
+| Y + D-pad | Walk (stands in for a partial stick tilt) |
+| A while moving | Roll |
+| A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
+| B | Kokiri Sword slash; press again during the slash for the combo finisher |
+| L (hold) | Z-target with nothing targeted: the camera stays behind Link, he keeps facing forward, strafes sideways and backpedals |
+| L (tap) | Centre the camera behind Link |
+| START | Exit |
 
-There is no jump button, as in the original. Link only jumps by running off ledges, and this test has none.
+There is no jump button, as in the original. In Kokiri Forest (when the scene has been generated), Link also:
+- jumps automatically when he runs off a ledge, and falls and lands when he walks off one
+- hops up ledges 18–27 units high, and pulls himself up ledges up to 71 units high
+- climbs ladders and vines: push into one to grab it, then D-pad up/down (and left/right on vines), and climb off at the top or bottom
+- voids out (returns to the entrance) if he falls out of the map
 
-Movement uses the decompilation's values for child Link in Kokiri boots, converted from OOT's 20 Hz logic to 60 Hz:
-- speed curve from stick tilt, capped at 5.5 units per frame
-- acceleration of 2.0, plus braking and turning steps
-- a near-instant stop when the stick is released
-- turning in place from standing
-- braking before reversing direction (over 135Â°)
-- walk/run animation blending above speed 3.7, with the cycle rate tied to speed
-- a roll that lasts 20 animation frames at 1.25Ã— speed
+Values come from the decompilation's `z_player.c`, `z_player_lib.c` and child Link's `sAgeProperties`, converted from OOT's 20 Hz logic to 60 Hz:
+- ground movement: speed curve and 5.5 cap, acceleration, turning, braking, walk/run blending, and the roll
+- automatic jump: drop over 20, speed over 3, vertical speed 7.5 at a full run, gravity -1
+- ledge heights: hop below 27, `100step_up` below 39, `150step_up` below 47, and the jump-grab from there up to 71
+- ladders: 15-unit rungs, and the child ladder animations with their root motion
+- the sword: the forward slash and the combo from `D_80854190`
 
-The camera (`source/oot_camera.c`) reimplements the behaviour of OOT's normal field camera, `Camera_Normal1` with the `NORMAL0` setting that Kokiri Forest uses. It uses the decompilation's parameters for child Link (height 44):
-- an elastic distance of 93–139 units
-- a look-at point that eases towards Link's head
-- a 10° pitch target
-- swinging behind Link while he runs: strongly when he runs across or away from the view, barely when he runs towards it
-- a slow swing back behind him after he has stood still for 2 seconds
-
-It runs on OOT's 20 Hz frame clock with the game's camera-register rates, and is interpolated for 60 fps rendering. L swings it behind Link quickly. Camera collision with walls is not implemented yet.
+The code is in `source/player.c`. Some parts are approximations and are marked in the code: backpedalling speed, sheathing after 3 seconds, and the jump-grab shown as a pull-up.
 
 ## What this prototype tests
 
-- OOT-style ground movement in OOT units and binary angles: separate movement and facing yaw, an acceleration curve, braking, and a roll state
+- OOT-style player state machine (`source/player.c`) in OOT units and binary angles: ground movement, roll, Z-targeting, jumping and falling, ledge climbing, ladders and vines, and the sword
 - Camera-relative 8-way movement and a following camera
 - Animation sampling with frame interpolation, walk/run blending, and crossfades between states (with the generated model)
 - A hierarchical placeholder rig with procedural limb swing, used when no model has been generated
@@ -75,6 +75,7 @@ This writes `source/scene_model.h` (gitignored). The default scene is Kokiri For
 - 54 textures, about 110 KiB of VRAM bank B
 - the collision mesh: 1,372 solid polygons in a 256-unit grid
 - the entrance-0 spawn point and the daytime light settings
+- each collision polygon's wall type, so ladders and vines are recognised
 
 The preview is a top-down render, with the spawn point marked in red.
 
@@ -106,7 +107,10 @@ The first status line shows DS/DSi mode, CPU time per frame, fps, and the number
 
 ## Testing in an emulator
 
-`make DEFINES=-DAUTOPLAY_TEST` builds a ROM that plays scripted input: it stands for 1 s, runs up for 3 s, runs right for 1.5 s, then stands. This is useful for melonDS screenshots without a controller.
+`make DEFINES=-DAUTOPLAY_TEST` builds a ROM that plays scripted input, which is useful for melonDS screenshots without a controller:
+- the default script stands, runs up, runs right, then stands
+- `AUTOPLAY_TEST=2` climbs the ladder to Link's house, slashes twice, then Z-target strafes
+- `AUTOPLAY_TEST=3` slashes and does the combo every 2 s
 
 ## Build and test
 

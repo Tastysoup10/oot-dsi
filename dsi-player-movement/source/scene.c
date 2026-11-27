@@ -284,8 +284,9 @@ static int inside_wall(const SceneColPoly *p, float x, float y, float z)
     return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
 }
 
-void scene_push_walls(float *px, float *pz, float y, float radius)
+void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *touched)
 {
+    if (touched) touched->hit = 0;
     // Gather the polygons of every grid cell the cylinder touches.
     u16 seen[256];
     int nseen = 0;
@@ -313,6 +314,23 @@ void scene_push_walls(float *px, float *pz, float y, float radius)
                     continue;
                 const float hl = sqrtf(nx * nx + nz * nz);
                 if (hl < 0.01f) continue;
+                if (touched && (!touched->hit || d < touched->dist)) {
+                    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]];
+                    const s16 *c = scene_col_vtx[p->v[2]];
+                    touched->hit = 1;
+                    touched->nx = nx / hl;
+                    touched->nz = nz / hl;
+                    touched->dist = d;
+                    touched->wall_type = p->wall_type;
+                    const float lox = a[0] < b[0] ? (a[0] < c[0] ? a[0] : c[0]) : (b[0] < c[0] ? b[0] : c[0]);
+                    const float hix = a[0] > b[0] ? (a[0] > c[0] ? a[0] : c[0]) : (b[0] > c[0] ? b[0] : c[0]);
+                    const float loz = a[2] < b[2] ? (a[2] < c[2] ? a[2] : c[2]) : (b[2] < c[2] ? b[2] : c[2]);
+                    const float hiz = a[2] > b[2] ? (a[2] > c[2] ? a[2] : c[2]) : (b[2] > c[2] ? b[2] : c[2]);
+                    touched->centre_x = (lox + hix) * 0.5f;
+                    touched->centre_z = (loz + hiz) * 0.5f;
+                    touched->min_y = a[1] < b[1] ? (a[1] < c[1] ? a[1] : c[1]) : (b[1] < c[1] ? b[1] : c[1]);
+                    touched->max_y = a[1] > b[1] ? (a[1] > c[1] ? a[1] : c[1]) : (b[1] > c[1] ? b[1] : c[1]);
+                }
                 *px += nx / hl * (radius - d);
                 *pz += nz / hl * (radius - d);
             }
@@ -340,9 +358,10 @@ int scene_floor_height(float x, float z, float y_top, float *floor_y)
     (void)x; (void)z; (void)y_top; (void)floor_y;
     return 0;
 }
-void scene_push_walls(float *x, float *z, float y, float radius)
+void scene_push_walls(float *x, float *z, float y, float radius, SceneWall *touched)
 {
     (void)x; (void)z; (void)y; (void)radius;
+    if (touched) touched->hit = 0;
 }
 
 #endif

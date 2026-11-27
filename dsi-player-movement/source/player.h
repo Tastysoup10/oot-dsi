@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: CC0-1.0
+// Child Link's player controls for the DSi prototype.
+//
+// An independent reimplementation of the behaviour of OOT's player actor as
+// documented by the ZeldaRET decompilation (z_player.c, z_player_lib.c):
+// running, rolling, Z-targeting, automatic jumps off ledges, ledge climbing,
+// ladders and vines, and the Kokiri Sword. No game code is included.
+#ifndef OOT_DSI_PLAYER_H
+#define OOT_DSI_PLAYER_H
+
+#include <nds.h>
+#include "link_model.h"
+#include "skeleton.h"
+
+typedef enum {
+    PS_GROUND,      // standing, walking, running (also Z-targeting)
+    PS_ROLL,
+    PS_AIR,         // jumping or falling
+    PS_LAND,        // landing animation
+    PS_LEDGE,       // pulling up onto a ledge
+    PS_CLIMB,       // on a ladder or vines
+    PS_ATTACK,      // Kokiri Sword slash
+} PlayerState;
+
+typedef enum { POSE_WAIT, POSE_MOVE, POSE_PARALLEL, POSE_CLIP } PoseKind;
+
+typedef struct {
+    // World state (OOT world units; per-frame values are per 20 Hz frame).
+    float x, y, z;
+    float vel_y;
+    float speed;
+    s16 yaw;            // movement direction (Player::yaw)
+    s16 shape_yaw;      // facing (actor.shape.rot.y)
+    PlayerState state;
+    int grounded;
+    int frame_tick;     // 60 Hz steps; 20 Hz game frames happen every third
+
+    // Ground movement and animation.
+    float phase;        // walk/run cycle in walk frames (Player::unk_868)
+    float idle_frame;
+    int parallel;       // Z-targeting with nothing targeted
+    s16 parallel_yaw;
+
+    // One-shot / looping clips (jumping, climbing, attacks...).
+    int clip;
+    float clip_frame;
+    float clip_speed;   // frames per 20 Hz frame (negative plays backwards)
+    int clip_loop;
+    int clip_root_motion;   // climbing: root drawn relative to climb_base, delta committed at the end
+    int root_committed;     // the finished clip's movement has been added to x/y/z
+    int clip_ended;         // a one-shot clip has reached its end (reported once)
+    s16 climb_base[3];      // reference root for root-motion clips (model units)
+    float y_visual;     // extra vertical draw offset (shape.yOffset), world units
+    float roll_frame;
+
+    // Jumping and falling.
+    float fall_start_y;
+    float safe_x, safe_y, safe_z;   // void-out respawn point (the entrance)
+    s16 safe_yaw;
+
+    // Ledges and climbing.
+    int ledge_timer;    // 20 Hz frames spent pushing against a climbable ledge
+    float wall_nx, wall_nz;
+    int climb_vines;    // 0 ladder, 1 vines
+    int climb_dir;      // +1 up, -1 down, 2 right, -2 left, 0 idle
+    int climb_exit;     // 1 = climbing off the top, -1 = off the bottom
+
+    // Sword.
+    int sword_out;
+    int sheathe_timer;
+    int combo_queued;
+
+    // Pose output.
+    PoseKind pose_kind;
+    int pose_clip;      // clip shown when pose_kind == POSE_CLIP (for crossfades)
+    int morph;
+    s16 morph_from[LINK_ANIM_STRIDE];
+    s16 pose[LINK_ANIM_STRIDE];
+    int child_root_adjust;
+    SkeletonPose rig;   // placeholder rig when no model is available
+
+    LinkBlink blink;
+    int blink_face;
+} Player;
+
+void player_init(Player *p, float x, float y, float z, s16 yaw);
+
+// One 60 Hz step. cam_yaw: camera facing (for camera-relative input).
+// has_scene: collide with the converted scene; otherwise stay on the flat
+// test terrain within +-limit.
+void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit);
+
+// Draw-time helpers.
+u32 player_link_groups(const Player *p);
+const char *player_state_name(const Player *p);
+
+#endif

@@ -45,7 +45,20 @@ typedef struct {
     u16 v[3];
     s16 nx, ny, nz;     // unit normal * 32767
     s16 dist;           // plane: n . p + dist = 0
+    u8 wall_type;       // SURFACETYPE0 wall type: 2 = ladder, 4 = climbable (vines)
 } SceneColPoly;
+
+enum { SCENE_WALL_LADDER = 2, SCENE_WALL_VINES = 4 };
+
+// The wall a cylinder touched during scene_push_walls (the closest one).
+typedef struct {
+    int hit;
+    float nx, nz;       // horizontal unit normal, pointing out of the wall
+    float dist;         // distance from the cylinder axis to the wall plane (before pushing)
+    u8 wall_type;
+    float centre_x, centre_z;  // middle of the wall polygon's horizontal extent
+    float min_y, max_y;        // vertical extent of the wall polygon
+} SceneWall;
 
 // Returns 1 when the generated scene header was present at build time.
 int scene_available(void);
@@ -76,6 +89,7 @@ int scene_draw(float eye_x, float eye_y, float eye_z, float fwd_x, float fwd_y, 
 int scene_floor_height(float x, float z, float y_top, float *floor_y);
 
 // Push a vertical cylinder (centre x/z, checked at height y) out of walls.
-void scene_push_walls(float *x, float *z, float y, float radius);
+// If touched is not NULL it receives the closest wall touched.
+void scene_push_walls(float *x, float *z, float y, float radius, SceneWall *touched);
 
 #endif

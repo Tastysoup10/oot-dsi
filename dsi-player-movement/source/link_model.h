@@ -15,7 +15,28 @@
 #define LINK_ANIM_STRIDE (22 * 3 + 1)
 
 // Order must match DEFAULT_ANIMS in scripts/convert_link_child.py.
-enum { LINK_ANIM_WAIT, LINK_ANIM_WALK, LINK_ANIM_RUN, LINK_ANIM_ROLL, LINK_ANIM_COUNT };
+enum {
+    LINK_ANIM_WAIT, LINK_ANIM_WALK, LINK_ANIM_RUN, LINK_ANIM_ROLL,
+    LINK_ANIM_RUN_JUMP, LINK_ANIM_JUMP, LINK_ANIM_FALL, LINK_ANIM_LANDING, LINK_ANIM_SHORT_LANDING,
+    LINK_ANIM_STEP_UP_100, LINK_ANIM_STEP_UP_150, LINK_ANIM_JUMP_250_START,
+    LINK_ANIM_JUMP_CLIMB_HOLD, LINK_ANIM_JUMP_CLIMB_UP,
+    LINK_ANIM_LADDER_START, LINK_ANIM_LADDER_UP_L, LINK_ANIM_LADDER_UP_R,
+    LINK_ANIM_LADDER_END_BOTTOM, LINK_ANIM_LADDER_END_TOP,
+    LINK_ANIM_VINE_START, LINK_ANIM_VINE_UP_L, LINK_ANIM_VINE_UP_R,
+    LINK_ANIM_VINE_SIDE_L, LINK_ANIM_VINE_SIDE_R,
+    LINK_ANIM_SIDE_WALK, LINK_ANIM_BACK_WALK,
+    LINK_ANIM_SLASH, LINK_ANIM_SLASH_END, LINK_ANIM_COMBO, LINK_ANIM_COMBO_END,
+    LINK_ANIM_COUNT
+};
+
+// Display groups (LinkBatch.group). Group 0 is always drawn; the others are
+// alternative limb display lists, as Player swaps them for the sword.
+enum {
+    LINK_GROUP_ALWAYS, LINK_GROUP_LEFT_HAND, LINK_GROUP_LEFT_FIST_SWORD,
+    LINK_GROUP_BACK_SWORD, LINK_GROUP_BACK_EMPTY
+};
+#define LINK_GROUPS_SHEATHED ((1 << LINK_GROUP_ALWAYS) | (1 << LINK_GROUP_LEFT_HAND) | (1 << LINK_GROUP_BACK_SWORD))
+#define LINK_GROUPS_SWORD_OUT ((1 << LINK_GROUP_ALWAYS) | (1 << LINK_GROUP_LEFT_FIST_SWORD) | (1 << LINK_GROUP_BACK_EMPTY))
 
 typedef struct {
     s16 x, y, z;        // joint position, model units (raw N64 values)
@@ -36,6 +57,7 @@ typedef struct {
     s16 face_slot;      // 0 = fixed texture, 1 = eyes, 2 = mouth (swapped per frame)
     u32 tex_flags;      // GL_TEXTURE_WRAP_S/T and GL_TEXTURE_FLIP_S/T bits
     u16 first, count;   // range in the vertex array
+    u8 group;           // LINK_GROUP_*
 } LinkBatch;
 
 typedef struct {
@@ -66,6 +88,9 @@ int link_model_anim_frames(int anim);
 // interpolating between frames and wrapping around the loop.
 void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE]);
 
+// Root translation (model units) of an animation frame, for root motion.
+void link_model_anim_root(int anim, int frame, s16 root[3]);
+
 // out = a + (b - a) * weight / 256, rotations taking the shortest way round.
 // out may alias a or b.
 void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_STRIDE]);
@@ -76,7 +101,11 @@ void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_
 // push the matrix stack deeper than LINK_MTX_SLOT_BASE - 8 levels.
 #define LINK_MTX_SLOT_BASE 12
 // eyes: PLAYER_EYES_* (0 open .. 7 wincing); mouth: PLAYER_MOUTH_* (0 closed .. 3 smile).
-void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth);
+// groups: bit mask of LINK_GROUP_* to draw. child_root_adjust: scale the root
+// translation by 0.64 (off for animations played with
+// ANIM_FLAG_DISABLE_CHILD_ROOT_ADJUSTMENT, such as climbing).
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
+                     int child_root_adjust);
 
 // Face blinking as in Player_UpdateCommon / FaceChange_UpdateBlinking(20, 80, 6).
 typedef struct {

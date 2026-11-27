@@ -327,19 +327,36 @@ def parse_collision(scene_dir):
         r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\}", read_inc(scene_dir / (base + "_VtxList.inc.c")))]
     polys = []
     text = read_inc(scene_dir / (base + "_PolyList.inc.c"))
-    pat = (r"(\d+),\s*//\s*type\s*\{\s*COLPOLY_VTX\((\d+),\s*(\d+)\),\s*//\s*0\s*COLPOLY_VTX\((\d+),\s*(\d+)\),"
-           r"\s*//\s*1\s*COLPOLY_VTX\((\d+),\s*(\d+)\),\s*//\s*2\s*\},\s*//\s*vtxData\s*\{\s*"
+    # The vertex flags may be numbers or COLPOLY_IGNORE_* names.
+    pat = (r"(\d+),\s*//\s*type\s*\{\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),\s*//\s*0\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),"
+           r"\s*//\s*1\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),\s*//\s*2\s*\},\s*//\s*vtxData\s*\{\s*"
            r"COLPOLY_SNORMAL\(([-\d.]+)\),\s*//\s*x\s*COLPOLY_SNORMAL\(([-\d.]+)\),\s*//\s*y\s*"
            r"COLPOLY_SNORMAL\(([-\d.]+)\),\s*//\s*z\s*\},\s*//\s*normal\s*" + NUM + r",\s*//\s*dist")
+
+    def ignores_entity(flags):
+        flags = flags.strip()
+        if re.fullmatch(r"-?(0x[0-9A-Fa-f]+|\d+)", flags):
+            return bool(int(flags, 0) & 2)
+        return "IGNORE_ENTITY" in flags
+
+    matched = 0
     for m in re.finditer(pat, text):
         g = m.groups()
-        flags = int(g[2])
-        if flags & 2:  # COLPOLY_IGNORE_ENTITY: actors pass through it
+        matched += 1
+        if ignores_entity(g[2]):  # COLPOLY_IGNORE_ENTITY: actors pass through it
             continue
         n = tuple(float(x) for x in g[7:10])
-        polys.append({"v": (int(g[1]), int(g[3]), int(g[5])), "n": n,
+        polys.append({"v": (int(g[1]), int(g[3]), int(g[5])), "n": n, "type": int(g[0]),
                       "ns": tuple(int(x * 32767) for x in n), "dist": num(g[10])})
     count = len(re.findall(r"//\s*type", text))
+    if matched != count:
+        raise SystemExit("collision: parsed %d of %d polygons" % (matched, count))
+    # Wall type of each surface type (SURFACETYPE0's WALL_TYPE_n): 2 = ladder,
+    # 4 = climbable (vines), others as in D_80119D90.
+    surface_text = read_inc(scene_dir / (base + "_SurfaceTypes.inc.c"))
+    wall_types = [int(w) for w in re.findall(r"SURFACETYPE0\([^)]*?WALL_TYPE_(\d+)", surface_text, re.S)]
+    for poly in polys:
+        poly["wall"] = wall_types[poly["type"]] if poly["type"] < len(wall_types) else 0
     return vtx, polys, count
 
 
@@ -392,7 +409,7 @@ def write_header(path, conv, scene, col, spawn, light):
     if len(flat) > 65535 or len(polys) > 65535:
         raise SystemExit("collision grid too large for u16 indices")
     pv = ["    {%d, %d, %d}," % v for v in vtx]
-    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d}," % (p["v"] + p["ns"] + (p["dist"],)) for p in polys]
+    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d}," % (p["v"] + p["ns"] + (p["dist"], p["wall"])) for p in polys]
 
     def rows(vals, per=24):
         return "\n".join("    " + ", ".join(str(x) for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
@@ -459,7 +476,7 @@ static const s16 scene_col_vtx[SCENE_COL_VTX_COUNT][3] = {
 %s
 };
 static const SceneColPoly scene_col_polys[SCENE_COL_POLY_COUNT] = {
-    // vertex indices, normal (x32767), plane distance
+    // vertex indices, normal (x32767), plane distance, wall type (2 ladder, 4 vines)
 %s
 };
 static const u16 scene_grid_start[SCENE_GRID_W * SCENE_GRID_H + 1] = {
