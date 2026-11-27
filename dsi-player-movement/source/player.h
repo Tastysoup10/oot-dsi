@@ -38,8 +38,12 @@ typedef struct {
     // Ground movement and animation.
     float phase;        // walk/run cycle in walk frames (Player::unk_868)
     float idle_frame;
-    int parallel;       // Z-targeting with nothing targeted
+    int parallel;       // Z-targeting (Parallel or locked on): face parallel_yaw
     s16 parallel_yaw;
+    int ztarget;        // set by the caller each frame: 0 none, 1 Parallel, 2 locked on
+    float focus[3];     // the locked-on actor's focus point (ztarget == 2)
+    int indoors;        // set by the caller: no side hops or backflips (ROOM_TYPE_INDOORS)
+    int hop;            // in a side hop (1 left, 3 right) or backflip (2), else 0
 
     // One-shot / looping clips (jumping, climbing, attacks...).
     int clip;
@@ -91,6 +95,10 @@ void player_init(Player *p, float x, float y, float z, s16 yaw);
 void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit);
 
 // Draw-time helpers.
+// Direction of the D-pad relative to Link's facing, as
+// Player_ProcessControlStick: -1 none, 0 forward, 1 left, 2 back, 3 right.
+int player_stick_direction(const Player *p, s16 cam_yaw, u16 held);
+
 u32 player_link_groups(const Player *p);
 const char *player_state_name(const Player *p);
 

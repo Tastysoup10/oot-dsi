@@ -72,6 +72,10 @@ DEFAULT_ANIMS = (
     # Kokiri Sword
     "link_fighter_normal_kiru", "link_fighter_normal_kiru_end",
     "link_fighter_normal_kiru_finsh", "link_fighter_normal_kiru_finsh_end",
+    # Z-targeting: side hops and the backflip, with their landings (D_80853D4C)
+    "link_fighter_Lside_jump", "link_fighter_Lside_jump_end",
+    "link_fighter_backturn_jump", "link_fighter_backturn_jump_end",
+    "link_fighter_Rside_jump", "link_fighter_Rside_jump_end",
 )
 
 # Display groups (LinkBatch.group): the DS draws group 0 always and chooses

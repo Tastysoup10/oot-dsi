@@ -13,7 +13,11 @@ The controls follow child Link's controls in Ocarina of Time:
 | A while moving | Roll |
 | A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
 | B | Kokiri Sword slash; press again during the slash for the combo finisher |
-| L (hold) | Z-target with nothing targeted: the camera stays behind Link, he keeps facing forward, strafes sideways and backpedals |
+| L (hold) | Z-target. With a character or sign in range, lock onto it: Link faces it, the camera keeps both in view, and a reticle marks it. With nothing in range: the camera stays behind Link, he keeps facing forward, strafes sideways and backpedals |
+| L (release and press again quickly) | Switch to the next target (the one under the arrow) |
+| L + A + left/right | Side hop |
+| L + A + down | Backflip |
+| L + A (no direction or forward) | Roll |
 | L (tap) | Centre the camera behind Link |
 | START | Exit |
 
@@ -143,6 +147,39 @@ This writes `source/npc_model.h` (gitignored), with four models: a Kokiri boy, a
 Tested on a PC: every character stands on the floor, blocks Link when he walks into it on the same level, and has valid animation data.
 
 Not yet: turning the head and body towards Link, talking, walking routines, the characters inside the houses, and shadows.
+
+## Z-targeting
+
+`source/attention.c` reimplements OOT's targeting (the "attention" system), using the townspeople and signs as targets. It needs the generated characters and dialogue (see below); without them, L only gives the Parallel mode with nothing targeted.
+
+- **Finding a target** (`Attention_FindActor`): the nearest character or sign that is
+  - within its attention range: 100 units for most characters (`ATTENTION_RANGE_6`), 170 for the Kokiri girl of type 5 (`ATTENTION_RANGE_1`), and 70 for signs (`ATTENTION_RANGE_0`)
+  - within about 60° of Link's facing
+  - on screen, with OOT's margins
+  
+  A turning arrow floats over it: blue for people, green for signs. Holding back while locked on hides it.
+- **The L button** (`Player_UpdateZTargeting`, hold targeting):
+  - pressing L locks onto the target under the arrow, or starts Parallel if there is none
+  - after L is released, the lock-on lasts 5 more game frames, so a quick second press switches to the next target
+  - the lock-on is released once Link is further than `sqrt(range × leash range)` from the target (about 103 units for most characters). The leash is ignored for the first 10 frames of a lock-on.
+- **Link** turns to face the target at `Player_UpdateShapeYaw`'s rate and strafes around it with the Z-targeting movement and animations.
+  - A with left, right or back does a side hop or a backflip (`func_8083BCD0`): 8.5 speed and 3.5 upward speed for hops, 6.0 and 5.8 for the backflip, with the fighter jump animations and their landings.
+  - A with no direction or forward rolls. The game's jump attack (A while holding the sword out) is not done yet.
+  - In the pre-rendered rooms there are no hops, as indoors in the game.
+- **The camera** is OOT's friendly lock-on camera (`Camera_KeepOn1` with the `NORMAL0` setting's Z-target data):
+  - it first swings round behind Link over 4 frames
+  - it looks from Link's head part of the way towards the target, keeps 120–140 units away, and turns to keep the target within 25–45° of the centre of the view
+  - its pitch depends on the distance and the target's height
+- **The reticle**: four triangles converge on the target, then spin around it. When the lock-on ends, they fade out. They are drawn in screen space in front of the scene. The triangle and arrow shapes are drawn by the prototype; the game's models are not used.
+
+Tested on a PC (the player, targeting and camera code run against a test character): lock-on, the leash distance, Parallel, the side hops and backflip, and the lock-on camera keeping the target in view while Link circles it.
+
+Not yet:
+- the game's movement actions while Z-targeting (side-walking at 0.4× speed, the targeting run), so strafing uses the prototype's Parallel movement and can drift away from a target until the leash releases it
+- enemies (hostile lock-on and its camera)
+- Navi
+- the jump attack
+- the lock-on sounds
 
 ## Optional: talking and signs
 

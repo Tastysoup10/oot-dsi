@@ -39,6 +39,7 @@ typedef struct {
     u8 scene, model, anim;
     s16 x, y, z, yaw;
     u16 talk_first, talk_repeat;    // messages: the first time, and afterwards
+    u8 attention_range;             // ATTENTION_RANGE_* type (Z-targeting distance)
 } NpcPlacement;
 
 int npc_available(void);
@@ -62,5 +63,9 @@ int npc_drawn_count(void);
 // looks without marking.
 int npc_talk_peek(float x, float z, s16 facing);
 int npc_talk(float x, float z, s16 facing);
+
+// Z-targeting: the active characters' positions (feet), focus points (head
+// height) and attention range types. Returns 0 if `i` is out of range.
+int npc_attention_get(int i, float *x, float *y, float *z, float *focus_y, int *range);
 
 #endif

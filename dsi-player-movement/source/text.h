@@ -39,5 +39,9 @@ void text_draw_box(void);
 // The sign Link can read: close, in front of the sign and facing it.
 // Returns its message, or 0.
 int text_sign_peek(int scene, float x, float z, s16 facing);
+// Z-targeting: the i-th sign of `scene` (position and focus height, the sign
+// plus 44 as EnKanban sets it). Signs use ATTENTION_RANGE_0. Returns 0 past
+// the last one.
+int text_sign_attention_get(int scene, int i, float *x, float *y, float *z, float *focus_y);
 
 #endif

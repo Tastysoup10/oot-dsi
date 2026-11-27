@@ -23,6 +23,14 @@ typedef struct {
     int start_swing_timer;
     s16 swing_yaw_target;
     int centering;                  // frames of L-button recentring left
+
+    // Lock-on (Camera_KeepOn1)
+    int lock_active;                // the last update was a lock-on update
+    int lock_anim;                  // frames of the swing behind Link left
+    int lock_target;                // id of the target (a new one restarts the at blend)
+    float lock_r0;                  // at->eye when the lock-on began
+    s16 lock_yaw0, lock_pitch0;
+    float lock_ypos;                // the player height the look-at follows
 } OotCamera;
 
 // Place the camera behind a player at (x, y, z) facing yaw (binary angle).
@@ -32,6 +40,14 @@ void oot_camera_init(OotCamera *c, float x, float y, float z, s16 yaw);
 // facing. recenter: the L button was pressed (swing behind Link, as
 // Z-targeting with nothing to target does).
 void oot_camera_update(OotCamera *c, float x, float y, float z, s16 shape_yaw, int recenter);
+
+// Advance one 20 Hz game frame locked onto a friendly actor
+// (CAM_MODE_Z_TARGET_FRIENDLY: Camera_KeepOn1 with the NORMAL0 setting).
+// target: the actor's focus point; target_id identifies it; grounded: the
+// player is on the floor. The camera looks between Link and the target and
+// swings round to keep both in view.
+void oot_camera_update_lockon(OotCamera *c, float x, float y, float z, int grounded,
+                              const float target[3], int target_id);
 
 // Eye and look-at point interpolated between the last two updates (t 0..1).
 void oot_camera_view(const OotCamera *c, float t, float eye[3], float at[3]);

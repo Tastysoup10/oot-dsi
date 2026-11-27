@@ -59,6 +59,14 @@
 #define LEDGE_PULL_RATE  1.5f   // Math_StepToF(&shape.yOffset, 0, 150) per frame
 #define LEDGE_CLIMB_SPEED 1.3f
 
+// ---- Z-targeting ---------------------------------------------------------------
+#define LOCK_ON_TURN     4000   // Player_UpdateShapeYaw: face the focus actor
+#define HOP_SPEED_SIDE   8.5f   // func_8083BCD0: side hops
+#define HOP_SPEED_BACK   6.0f   //   ... and the backflip
+#define HOP_VEL_SIDE     3.5f
+#define HOP_VEL_BACK     5.8f
+#define HOP_ANIM_SPEED   (2.0f / 3.0f)  // Player_AnimPlayOnceAdjusted
+
 // ---- Sword --------------------------------------------------------------------
 #define SHEATHE_FRAMES   60     // approximation: sheathe after 3 s without attacking
 
@@ -221,6 +229,7 @@ static void enter_ground(Player *p, int morph)
     p->grounded = 1;
     p->vel_y = 0.0f;
     p->y_visual = 0.0f;
+    p->hop = 0;
     set_pose(p, p->speed > 0.0f ? POSE_MOVE : POSE_WAIT, -1, morph);
 }
 
@@ -239,6 +248,22 @@ static void enter_air(Player *p, int jump)
         p->vel_y = 0.0f;
         play_clip(p, LINK_ANIM_FALL, 1.0f, 1, 0);
     }
+}
+
+// func_8083BCD0: A with the D-pad left, right or back while Z-targeting.
+// dir: 1 left, 2 back (backflip), 3 right. Speed and direction are fixed for
+// the whole jump.
+static void start_hop(Player *p, int dir)
+{
+    static const int anims[4] = { 0, LINK_ANIM_HOP_LEFT, LINK_ANIM_BACKFLIP, LINK_ANIM_HOP_RIGHT };
+    p->state = PS_AIR;
+    p->grounded = 0;
+    p->fall_start_y = p->y;
+    p->vel_y = (dir & 1) ? HOP_VEL_SIDE : HOP_VEL_BACK;
+    p->speed = (dir & 1) ? HOP_SPEED_SIDE : HOP_SPEED_BACK;
+    p->yaw = (s16)(p->shape_yaw + (dir << 14));
+    p->hop = dir;
+    play_clip(p, anims[dir], HOP_ANIM_SPEED, 0, 0);
 }
 
 static void face_wall(Player *p, float nx, float nz)
@@ -375,6 +400,11 @@ static void update_air(Player *p, int has_scene, float limit)
     if (advance_clip(p) && (p->clip == LINK_ANIM_RUN_JUMP || p->clip == LINK_ANIM_JUMP))
         play_clip(p, LINK_ANIM_FALL, 1.0f, 1, 0);
 
+    // Still facing the locked-on actor in the air (Player_UpdateShapeYaw).
+    if (p->ztarget == 2)
+        p->shape_yaw = step_angle(p->shape_yaw, atan2_angle(p->focus[0] - p->x, p->focus[2] - p->z),
+                                  (int)(LOCK_ON_TURN * ANGLE_STEP_SCALE * DT));
+
     p->vel_y += GRAVITY * DT;
     if (p->vel_y < MAX_FALL_SPEED) p->vel_y = MAX_FALL_SPEED;
     const float old_x = p->x, old_z = p->z, old_y = p->y;
@@ -414,7 +444,17 @@ static void update_air(Player *p, int has_scene, float limit)
         const float fall = p->fall_start_y - p->y;
         p->grounded = 1;
         p->vel_y = 0.0f;
-        if (p->speed > 0.5f && fall < HARD_LANDING) {
+        if (p->hop) {
+            // The hop's own landing (D_80853D4C, not locked onto an enemy).
+            // Approximation: the speed stops at once (the game's idle action
+            // brakes it within a frame or two).
+            static const int ends[4] = { 0, LINK_ANIM_HOP_LEFT_END, LINK_ANIM_BACKFLIP_END, LINK_ANIM_HOP_RIGHT_END };
+            const int end = ends[p->hop];
+            p->hop = 0;
+            p->speed = 0.0f;
+            p->state = PS_LAND;
+            play_clip(p, end, 1.0f, 0, 0);
+        } else if (p->speed > 0.5f && fall < HARD_LANDING) {
             enter_ground(p, 1);             // keep running
         } else {
             p->speed = 0.0f;
@@ -493,10 +533,13 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
     const s16 yaw_target = cam_yaw + atan2_angle((float)-dx, (float)dy);
     const int turn = (int)(TURN_STEP * ANGLE_STEP_SCALE * DT);
 
-    // Z-targeting with nothing targeted: keep facing forward and strafe.
+    // Z-targeting: with nothing targeted (Parallel) keep facing forward and
+    // strafe; locked on, turn to face the target and strafe around it.
     const int was_parallel = p->parallel;
-    p->parallel = (held & KEY_L) != 0;
+    p->parallel = p->ztarget != 0;
     if (p->parallel && !was_parallel) p->parallel_yaw = p->shape_yaw;
+    if (p->ztarget == 2) p->parallel_yaw = atan2_angle(p->focus[0] - p->x, p->focus[2] - p->z);
+    const int stick_dir = has_input ? (int)((u16)((s16)(yaw_target - p->shape_yaw) + 0x2000) >> 14) : -1;
 
     float speed_target = has_input ? speed_from_stick((held & KEY_Y) ? STICK_WALK : STICK_FULL) : 0.0f;
     if (p->parallel && has_input && abs_s16((s16)(yaw_target - p->parallel_yaw)) > 0x6000 &&
@@ -507,9 +550,18 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         // Player_Action_Roll.
         p->roll_frame += ROLL_ANIM_SPEED * DT;
         p->clip_frame = p->roll_frame;
+        // OOT keeps the full speed only while the stick points forward
+        // (unk_84B == 0); any other direction slows the roll to 3. The D-pad
+        // only has 8 directions, so "forward" is the one nearest Link's
+        // facing relative to the camera: holding it keeps the speed, and
+        // adding left/right (or letting go) slows the roll down. Comparing
+        // the snapped directions keeps camera lag from deciding the
+        // diagonals, which sit exactly on OOT's 45-degree boundary.
         float roll_speed = speed_target * 1.5f;
-        const s16 diff = (s16)(yaw_target - p->shape_yaw);
-        if (roll_speed < ROLL_MIN_SPEED || !has_input || abs_s16(diff) > 0x2000)
+        const s16 facing_rel = (s16)(p->shape_yaw - cam_yaw);
+        const s16 forward_dir = (s16)((facing_rel + 0x1000) & 0xE000);
+        const s16 input_dir = (s16)(((s16)(yaw_target - cam_yaw) + 0x1000) & 0xE000);
+        if (roll_speed < ROLL_MIN_SPEED || !has_input || input_dir != forward_dir)
             roll_speed = ROLL_MIN_SPEED;
         p->speed = asym_step_to(p->speed, roll_speed, MOVE_ACCEL * DT, MOVE_DECEL * DT);
         p->yaw = step_angle(p->yaw, p->shape_yaw, turn);
@@ -526,11 +578,17 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         if (has_input && !p->parallel) p->shape_yaw = p->yaw = yaw_target;
         play_clip(p, LINK_ANIM_SLASH, 1.0f, 0, 0);
         return;
-    } else if ((down & KEY_A) && has_input) {
-        // Player_TryRoll.
+    } else if ((down & KEY_A) && p->parallel && !p->indoors && stick_dir > 0) {
+        // Player_ActionHandler_10: side hop or backflip.
+        start_hop(p, stick_dir);
+        return;
+    } else if ((down & KEY_A) && (has_input || p->parallel)) {
+        // Player_TryRoll; while Z-targeting A also rolls with the D-pad
+        // forward or released (the jump attack is not implemented yet).
         p->state = PS_ROLL;
         p->roll_frame = 0.0f;
-        if (p->speed == 0.0f || p->parallel) p->yaw = p->shape_yaw = yaw_target;
+        if (!has_input) p->yaw = p->shape_yaw;
+        else if (p->speed == 0.0f || p->parallel) p->yaw = p->shape_yaw = yaw_target;
         p->clip = LINK_ANIM_ROLL;
         p->clip_speed = ROLL_ANIM_SPEED;
         p->clip_root_motion = 0;
@@ -559,7 +617,9 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
     if (p->state == PS_ROLL) {
         // keep the roll's facing
     } else if (p->parallel) {
-        p->shape_yaw = p->parallel_yaw;
+        p->shape_yaw = p->ztarget == 2
+            ? step_angle(p->shape_yaw, p->parallel_yaw, (int)(LOCK_ON_TURN * ANGLE_STEP_SCALE * DT))
+            : p->parallel_yaw;
     } else {
         p->shape_yaw = step_angle(p->shape_yaw, p->yaw, turn);
     }
@@ -711,6 +771,18 @@ void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, fl
     skeleton_build_walk_pose(&p->rig, p->phase * (2.0f * PI / WALK_ANIM_FRAMES), p->speed > 0.0f);
 }
 
+int player_stick_direction(const Player *p, s16 cam_yaw, u16 held)
+{
+    int dx = 0, dy = 0;
+    if (held & KEY_LEFT)  dx -= 1;
+    if (held & KEY_RIGHT) dx += 1;
+    if (held & KEY_UP)    dy += 1;
+    if (held & KEY_DOWN)  dy -= 1;
+    if (!dx && !dy) return -1;
+    const s16 yaw = cam_yaw + atan2_angle((float)-dx, (float)dy);
+    return (int)((u16)((s16)(yaw - p->shape_yaw) + 0x2000) >> 14);
+}
+
 u32 player_link_groups(const Player *p)
 {
     return p->sword_out ? LINK_GROUPS_SWORD_OUT : LINK_GROUPS_SHEATHED;
@@ -720,10 +792,13 @@ const char *player_state_name(const Player *p)
 {
     switch (p->state) {
     case PS_GROUND:
+        if (p->ztarget == 2) return p->speed > 0.0f ? "lock-on move" : "lock-on";
         if (p->parallel) return p->speed > 0.0f ? "Z-target move" : "Z-target";
         return p->speed == 0.0f ? "wait" : p->speed > WALK_RUN_SPEED ? "run" : "walk";
     case PS_ROLL: return "roll";
-    case PS_AIR: return p->vel_y > 0.0f ? "jump" : "fall";
+    case PS_AIR:
+        if (p->hop) return p->hop == 2 ? "backflip" : "side hop";
+        return p->vel_y > 0.0f ? "jump" : "fall";
     case PS_LAND: return "land";
     case PS_LEDGE: return "climb ledge";
     case PS_CLIMB: return p->climb_vines ? "vines" : "ladder";

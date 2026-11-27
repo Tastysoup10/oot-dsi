@@ -114,6 +114,9 @@ void oot_camera_init(OotCamera *c, float x, float y, float z, s16 yaw)
     c->start_swing_timer = SWING_TIMER_DELAY + SWING_TIMER_RAMP;
     c->swing_yaw_target = g.yaw;
     c->centering = 0;
+    c->lock_active = 0;
+    c->lock_anim = 0;
+    c->lock_target = -1;
 }
 
 // Camera_CalcDefaultYaw: turn behind the player while they move; strongly
@@ -144,20 +147,29 @@ static s16 calc_default_pitch(const OotCamera *c, s16 cur, s16 target)
     return lerp_ceil_s(target, cur, step, 10);
 }
 
-void oot_camera_update(OotCamera *c, float x, float y, float z, s16 shape_yaw, int recenter)
+// Camera_Update: keep the previous state for interpolation, and measure the
+// player's speed over this frame.
+static void begin_update(OotCamera *c, float x, float z, float *xz_speed, float *speed_ratio)
 {
     for (int i = 0; i < 3; i++) {
         c->prev_at[i] = c->at[i];
         c->prev_eye[i] = c->eye[i];
     }
-
-    // Camera_Update: player speed over this frame.
     const float mx = x - c->last_player_x, mz = z - c->last_player_z;
-    const float xz_speed = sqrtf(mx * mx + mz * mz);
+    *xz_speed = sqrtf(mx * mx + mz * mz);
     c->last_player_x = x;
     c->last_player_z = z;
-    float speed_ratio = xz_speed / (RUN_SPEED_LIMIT * SPEED_RATIO_SCALE);
-    if (speed_ratio > 1.0f) speed_ratio = 1.0f;
+    *speed_ratio = *xz_speed / (RUN_SPEED_LIMIT * SPEED_RATIO_SCALE);
+    if (*speed_ratio > 1.0f) *speed_ratio = 1.0f;
+}
+
+void oot_camera_update(OotCamera *c, float x, float y, float z, s16 shape_yaw, int recenter)
+{
+    float xz_speed, speed_ratio;
+    begin_update(c, x, z, &xz_speed, &speed_ratio);
+    // Back from a lock-on: Camera_Normal1 carries on from where the lock-on
+    // camera is (playerToAtOffset eases back to the head).
+    c->lock_active = 0;
 
     const Geo at_eye = geo_diff(c->at, c->eye);   // at -> eye (== eyeNext)
 
@@ -227,6 +239,171 @@ void oot_camera_update(OotCamera *c, float x, float y, float z, s16 shape_yaw, i
     if (c->at_lerp_scale < AT_LERP_MIN) c->at_lerp_scale = AT_LERP_MIN;
     else if (c->at_lerp_scale >= AT_LERP_MAX) c->at_lerp_scale = AT_LERP_MAX;
     else c->at_lerp_scale *= AT_LERP_FAC;
+}
+
+// ---- Lock-on (Camera_KeepOn1, sSetNormal0ModeZTargetFriendlyData) -----------
+// KEEP1(-20, 120, 140, 25, 45, -5, 15, 15, 45, 50, ..., -50, 30). The
+// distances are not scaled by the player's height; the y offsets are.
+#define KEEP_Y_OFFSET          (-20.0f * DATA_SCALE)
+#define KEEP_GROUND_Y_OFFSET   (-50.0f * DATA_SCALE)
+#define KEEP_DIST_MIN          120.0f
+#define KEEP_DIST_MAX          140.0f
+#define KEEP_SWING_YAW_INIT     25.0f   // degrees
+#define KEEP_SWING_YAW_FINAL    45.0f
+#define KEEP_SWING_PITCH_INIT   -5.0f
+#define KEEP_SWING_PITCH_FINAL  15.0f
+#define KEEP_SWING_PITCH_ADJ    0.15f
+#define KEEP_AT_LERP            0.50f
+#define KEEP_GROUND_AT_LERP     0.30f
+#define LOCKON_NEAR_SCALE       0.15f   // CAM_GLOBAL_38
+#define LOCKON_FAR_SCALE        0.75f   // CAM_GLOBAL_39
+#define LOCKON_YPOS_RATE        0.40f   // CAM_GLOBAL_43
+#define LOCKON_ANIM_TIME        4       // CAM_DEFAULT_ANIM_TIME
+
+static float deg_to_binang(float d) { return d * (65536.0f / 360.0f); }
+static float binang_to_deg(s16 a) { return a * (360.0f / 65536.0f); }
+
+// Camera_ClampLERPScale
+static void clamp_lerp_scale(OotCamera *c, float max)
+{
+    if (c->at_lerp_scale < AT_LERP_MIN) c->at_lerp_scale = AT_LERP_MIN;
+    else if (c->at_lerp_scale >= max) c->at_lerp_scale = max;
+    else c->at_lerp_scale *= AT_LERP_FAC;
+}
+
+void oot_camera_update_lockon(OotCamera *c, float x, float y, float z, int grounded,
+                              const float target[3], int target_id)
+{
+    float xz_speed, speed_ratio;
+    begin_update(c, x, z, &xz_speed, &speed_ratio);
+    (void)xz_speed;
+
+    const Geo at_eye = geo_diff(c->at, c->eye);    // spC0 (and spB8: eyeNext is eye here)
+    if (!c->lock_active || target_id != c->lock_target) {
+        if (!c->lock_active) {
+            // Entering the mode: swing from here to behind Link over 4 frames.
+            c->lock_anim = LOCKON_ANIM_TIME + 1;
+            c->lock_r0 = at_eye.r;
+            c->lock_yaw0 = at_eye.yaw;
+            c->lock_pitch0 = at_eye.pitch;
+            c->lock_ypos = y;
+        }
+        c->lock_active = 1;
+        c->lock_target = target_id;
+        c->at_lerp_scale = 0.0f;    // a new target: the look-at blends over from scratch
+    }
+
+    // CAM_VIEW_TARGET: the offsets follow faster as Link moves.
+    c->xz_offset_rate = lerp_ceil_f(1.0f, c->xz_offset_rate, STEP_SCALE_XZ * speed_ratio, 0.1f);
+    c->y_offset_rate = lerp_ceil_f(1.0f, c->y_offset_rate, STEP_SCALE_Y * speed_ratio, 0.1f);
+    const int off_ground = !grounded;
+    if (!off_ground) c->lock_ypos = y;
+
+    // Camera_CalcAtForLockOn: look from Link's head part of the way towards
+    // the target (15% of the way when it is far, more when it is close).
+    const float head[3] = { x, y + PLAYER_HEIGHT, z };
+    const Geo to_target = geo_diff(head, target);   // spC8
+    Geo look = to_target;
+    if (KEEP_DIST_MIN < look.r) {
+        look.r *= LOCKON_NEAR_SCALE;
+    } else {
+        look.r = look.r * LOCKON_FAR_SCALE -
+                 look.r * (LOCKON_FAR_SCALE - LOCKON_NEAR_SCALE) * (look.r / KEEP_DIST_MIN);
+    }
+    float to_at_target[3] = { 0.0f, PLAYER_HEIGHT + (off_ground ? KEEP_GROUND_Y_OFFSET : KEEP_Y_OFFSET), 0.0f };
+    if (off_ground) {
+        look.r *= 0.2f;
+        c->xz_offset_rate = c->y_offset_rate = 0.01f;
+    }
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float look_v[3];
+    add_geo(origin, look, look_v);
+    for (int i = 0; i < 3; i++) to_at_target[i] += look_v[i];
+    if (!off_ground) {
+        c->lock_ypos = lerp_ceil_f(y, c->lock_ypos, LOCKON_YPOS_RATE, 0.1f);
+        to_at_target[1] -= y - c->lock_ypos;
+        c->to_at[0] = lerp_ceil_f(to_at_target[0], c->to_at[0], c->xz_offset_rate, 0.1f);
+        c->to_at[1] = lerp_ceil_f(to_at_target[1], c->to_at[1], c->y_offset_rate, 0.1f);
+        c->to_at[2] = lerp_ceil_f(to_at_target[2], c->to_at[2], c->xz_offset_rate, 0.1f);
+    } else {
+        // In the air: follow the height only partly once it leaves the view.
+        const float dy = y - c->lock_ypos;
+        const float ex = c->at[0] - c->eye[0], ez = c->at[2] - c->eye[2];
+        const float ang = atan2f(dy, sqrtf(ex * ex + ez * ez));
+        float phi = 1.0f;
+        if (ang > 20.0f * (PI / 180.0f)) phi = 1.0f - sinf(ang - 20.0f * (PI / 180.0f));
+        else if (ang < -10.0f * (PI / 180.0f)) phi = 1.0f - sinf(-10.0f * (PI / 180.0f) - ang);
+        to_at_target[1] -= dy * phi;
+        for (int i = 0; i < 3; i++) c->to_at[i] = lerp_ceil_f(to_at_target[i], c->to_at[i], 0.5f, 0.1f);
+        c->y_offset_rate = c->xz_offset_rate = 0.5f;
+    }
+    const float at_target[3] = { x + c->to_at[0], y + c->to_at[1], z + c->to_at[2] };
+    for (int i = 0; i < 3; i++)
+        c->at[i] = lerp_ceil_f(at_target[i], c->at[i], c->at_lerp_scale, 0.2f);
+    // How far the target is, as a fraction of the minimum distance (sp84).
+    const float nearness = to_target.r > KEEP_DIST_MIN ? 1.0f : to_target.r / KEEP_DIST_MIN;
+
+    // Distance: elastic between 120 and 140.
+    Geo eye_geo = geo_diff(c->at, c->eye);          // spD8
+    float dist_target, r_target;
+    if (eye_geo.r < KEEP_DIST_MIN) { dist_target = KEEP_DIST_MIN; r_target = R_UPDATE_RATE_INV; }
+    else if (eye_geo.r > KEEP_DIST_MAX) { dist_target = KEEP_DIST_MAX; r_target = R_UPDATE_RATE_INV; }
+    else { dist_target = eye_geo.r; r_target = 1.0f; }
+    c->r_rate_inv = lerp_ceil_f(r_target, c->r_rate_inv, STEP_SCALE_XZ, 0.1f);
+    const float dist = c->dist = lerp_ceil_f(dist_target, c->dist, 1.0f / c->r_rate_inv, 0.2f);
+
+    Geo at_target_geo = geo_diff(c->at, target);    // spD0
+    at_target_geo.r = dist - ((at_target_geo.r <= dist ? at_target_geo.r : dist) * 0.5f);
+    // The target may sit this far (degrees) off the view's centre line.
+    const float swing = KEEP_SWING_YAW_INIT + (KEEP_SWING_YAW_FINAL - KEEP_SWING_YAW_INIT) * (1.1f - nearness);
+    const float swing_far = swing + 10.0f;          // CAM_GLOBAL_13
+    eye_geo.r = c->dist = lerp_ceil_f(dist, c->dist, 0.06f, 2.0f);
+    eye_geo.yaw = at_eye.yaw;
+    // The target's angle from the view direction.
+    const s16 rel = (s16)(at_target_geo.yaw - (s16)(at_eye.yaw - 0x7FFF));
+    s16 pitch_ref = to_target.pitch;
+    if (c->lock_anim != 0) {
+        // The first frames: swing from where the camera was to straight
+        // behind Link, looking along Link -> target.
+        const int k = c->lock_anim - 1;
+        Geo behind = geo_diff(c->at, c->eye);
+        behind.yaw = to_target.yaw - 0x7FFF;
+        const float t = 1.0f / LOCKON_ANIM_TIME;
+        const float dr = (c->lock_r0 - behind.r) * t;
+        const s16 dyaw = (s16)((s16)(c->lock_yaw0 - behind.yaw) * t);
+        const s16 dpitch = (s16)((s16)(c->lock_pitch0 - behind.pitch) * t);
+        eye_geo.r = lerp_ceil_f(behind.r + dr * k, at_eye.r, 0.5f, 1.0f);
+        eye_geo.yaw = lerp_ceil_s((s16)(behind.yaw + dyaw * k), at_eye.yaw, 0.5f, 10);
+        eye_geo.pitch = lerp_ceil_s((s16)(behind.pitch + dpitch * k), at_eye.pitch, 0.5f, 10);
+        pitch_ref = behind.pitch;   // as in the game, which reuses the variable here
+        c->lock_anim--;
+    } else if ((rel < 0 ? -rel : rel) > (s16)deg_to_binang(swing)) {
+        // Too far off centre: turn towards it, faster the further off it is.
+        const float off = binang_to_deg(rel);
+        const float lim = swing + (swing_far - swing) *
+                          ((at_target_geo.r < eye_geo.r ? at_target_geo.r : eye_geo.r) / eye_geo.r);
+        const float a = (lim * lim - 2.0f) / (lim - 360.0f);
+        const float turn = (off * off) / (a * off + (2.0f - 360.0f * a));
+        const s16 step = (s16)deg_to_binang(turn);
+        eye_geo.yaw = (s16)((s16)((s16)(at_eye.yaw - 0x7FFF) + (rel >= 0 ? step : -step)) - 0x7FFF);
+    } else {
+        // Within range: drift slowly so the target settles at the edge of it.
+        const float rate = 0.02f * (1.0f - speed_ratio);
+        const s16 edge = (s16)(rel >= 0 ? deg_to_binang(swing) : -deg_to_binang(swing));
+        eye_geo.yaw = (s16)(at_eye.yaw - (s16)((edge - rel) * rate));
+    }
+
+    // Pitch: from -5 degrees (target close) to 15 (far), lower when the
+    // target is above Link's head, and adjusted by its height in view.
+    int pitch = (s16)deg_to_binang(KEEP_SWING_PITCH_INIT + (KEEP_SWING_PITCH_FINAL - KEEP_SWING_PITCH_INIT) * nearness);
+    pitch -= (s16)(pitch_ref * (0.5f + nearness * 0.5f));
+    pitch += (s16)(at_target_geo.pitch * KEEP_SWING_PITCH_ADJ);
+    if (pitch < -0x3200) pitch = -0x3200;
+    else if (pitch > 0x3200) pitch = 0x3200;
+    eye_geo.pitch = lerp_ceil_s((s16)pitch, at_eye.pitch, 0.10f, 10);   // CAM_GLOBAL_12
+    add_geo(c->at, eye_geo, c->eye);
+
+    clamp_lerp_scale(c, off_ground ? KEEP_GROUND_AT_LERP : KEEP_AT_LERP);
 }
 
 void oot_camera_view(const OotCamera *c, float t, float eye[3], float at[3])

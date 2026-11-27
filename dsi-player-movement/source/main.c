@@ -18,6 +18,7 @@
 #include "music.h"
 #include "npc.h"
 #include "text.h"
+#include "attention.h"
 
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
@@ -147,6 +148,7 @@ static void set_projection(void)
 #define FADE_FRAMES 12
 
 static int arrival_walk;    // 60 Hz steps of walking in left
+static Attention attention; // Z-targeting
 
 // Put Link at spawn `spawn` of the current scene and reset the camera, lights,
 // fog and projection for it.
@@ -172,6 +174,7 @@ static void place_player(Player *player, OotCamera *cam, int spawn)
     set_projection();
     player_init(player, sx, sy, sz, syaw);
     oot_camera_init(cam, player->x, player->y, player->z, player->shape_yaw);
+    attention_reset(&attention);
     arrival_walk = (mode == 14 || mode == 15 || (mode >= 8 && mode <= 12)) ? ARRIVAL_WALK_STEPS : 0;
 }
 
@@ -239,6 +242,7 @@ int main(void)
         music_start();          // Kokiri Forest's theme, from the converted sequence
     int sim_step = 0;        // 60 Hz simulation steps; the camera runs on every third (20 Hz)
     int camera_recenter = 0; // L pressed since the last camera update
+    int z_pressed = 0;       // L pressed since the last Z-targeting update
 
     int polygons = 0, vertices = 0, sent = 0;
     // Frame timing: interval between loop starts and CPU time spent per frame.
@@ -255,7 +259,7 @@ int main(void)
     printf("D-PAD move  Y+D-PAD walk\n");
     printf("A: roll (moving) / climb ledge\n");
     printf("B: sword (press again: combo)\n");
-    printf("L: Z-target (hold) / center cam\n");
+    printf("L: Z-target  L+A+dir: side hop\n");
     printf("START: exit\n");
     int frame_counter = 0;
 
@@ -278,7 +282,7 @@ int main(void)
         int steps = (int)((frame_us + 8357) / 16715);
         if (steps < 1) steps = 1;
         if (steps > 4) steps = 4;
-        if (down & KEY_L) camera_recenter = 1;
+        if (down & KEY_L) camera_recenter = z_pressed = 1;
         // Input is relative to the camera: the following camera, or a
         // pre-rendered room's fixed one.
         s16 input_yaw = oot_camera_input_yaw(&cam);
@@ -317,14 +321,43 @@ int main(void)
             down = 0;
             input_yaw = player.shape_yaw;
         }
+        // The D-pad's world direction, for the Z-targeting arrow.
+        int sdx = 0, sdy = 0;
+        if (held & KEY_LEFT)  sdx -= 1;
+        if (held & KEY_RIGHT) sdx += 1;
+        if (held & KEY_UP)    sdy += 1;
+        if (held & KEY_DOWN)  sdy -= 1;
+        const s16 stick_yaw = input_yaw + (s16)(atan2f((float)-sdx, (float)sdy) * (32768.0f / 3.14159265f));
+        float fovy, near_z, far_z;
+        scene_projection(&fovy, &near_z, &far_z);
         for (int i = 0; i < steps; i++) {
+            const int game_frame = (sim_step + 1) % 3 == 0;
+            if (game_frame) {
+                // Z-targeting once per 20 Hz game frame (Player_UpdateZTargeting,
+                // Attention_Update), not while talking or changing scenes.
+                float ve[3], va[3];
+                if (scene_is_prerendered()) scene_fixed_camera(ve, va);
+                else for (int k = 0; k < 3; k++) { ve[k] = cam.eye[k]; va[k] = cam.at[k]; }
+                attention_update(&attention, &player, scene_current(), (held & KEY_L) != 0, z_pressed,
+                                 stick_yaw, sdx || sdy, ve, va, fovy,
+                                 use_scene && fade == 0 && !text_active());
+                z_pressed = 0;
+            }
+            player.ztarget = attention_player_mode(&attention, player.focus);
+            player.indoors = scene_is_prerendered();
             player_update(&player, input_yaw, held, i == 0 ? down : 0,
                           use_scene, HALF_TERRAIN_OOT - 20.0f);
-            // OOT's camera runs once per 20 Hz game frame. While Z-targeting
-            // it stays behind Link.
+            // OOT's camera runs once per 20 Hz game frame. Locked on, it keeps
+            // Link and the target in view; Z with nothing targeted keeps it
+            // behind Link.
             if (++sim_step % 3 == 0) {
-                oot_camera_update(&cam, player.x, player.y, player.z, player.shape_yaw,
-                                  camera_recenter || player.parallel);
+                float target[3];
+                if (attention_camera_target(&attention, target))
+                    oot_camera_update_lockon(&cam, player.x, player.y, player.z, player.grounded, target,
+                                             attention.focus.kind * 256 + attention.focus.index);
+                else
+                    oot_camera_update(&cam, player.x, player.y, player.z, player.shape_yaw,
+                                      camera_recenter || player.parallel);
                 camera_recenter = 0;
             }
         }
@@ -424,6 +457,8 @@ int main(void)
             float fx = at[0] - eye[0], fy = at[1] - eye[1], fz = at[2] - eye[2];
             const float len = sqrtf(fx * fx + fy * fy + fz * fz);
             sent += npc_draw(eye[0], eye[1], eye[2], fx / len, fy / len, fz / len);
+            // The arrow over the next target and the lock-on reticle.
+            attention_draw(&attention, eye, at, fovy, near_z);
         }
         text_draw_box();
         const u32 t_end = cpuGetTiming();

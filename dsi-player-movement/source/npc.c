@@ -254,6 +254,20 @@ int npc_talk(float x, float z, s16 facing)
     return id;
 }
 
+int npc_attention_get(int i, float *x, float *y, float *z, float *focus_y, int *range)
+{
+    if (i < 0 || i >= active_count) return 0;
+    const Npc *n = &active[i];
+    *x = n->place->x;
+    *y = n->y;
+    *z = n->place->z;
+    // actor.focus is the head limb's position; approximated as a little
+    // below the top of the collision cylinder.
+    *focus_y = n->y + n->model->height - 6.0f;
+    *range = n->place->attention_range;
+    return 1;
+}
+
 static int by_distance(const void *a, const void *b)
 {
     const float d = (*(const Npc *const *)a)->dist - (*(const Npc *const *)b)->dist;
@@ -313,5 +327,10 @@ int npc_active_count(void) { return 0; }
 int npc_drawn_count(void) { return 0; }
 int npc_talk_peek(float x, float z, s16 facing) { (void)x; (void)z; (void)facing; return 0; }
 int npc_talk(float x, float z, s16 facing) { (void)x; (void)z; (void)facing; return 0; }
+int npc_attention_get(int i, float *x, float *y, float *z, float *focus_y, int *range)
+{
+    (void)i; (void)x; (void)y; (void)z; (void)focus_y; (void)range;
+    return 0;
+}
 
 #endif

@@ -311,6 +311,21 @@ int text_sign_peek(int scene, float x, float z, s16 facing)
     return 0;
 }
 
+int text_sign_attention_get(int scene, int i, float *x, float *y, float *z, float *focus_y)
+{
+    for (int k = 0; k < TEXT_SIGN_COUNT; k++) {
+        const TextSign *s = &text_signs[k];
+        if (s->scene != scene) continue;
+        if (i-- > 0) continue;
+        *x = s->x;
+        *y = s->y;
+        *z = s->z;
+        *focus_y = s->y + 44.0f;    // EnKanban: focus.pos.y += 44
+        return 1;
+    }
+    return 0;
+}
+
 #else  // no generated text
 
 int text_available(void) { return 0; }
@@ -322,6 +337,11 @@ void text_draw_box(void) {}
 int text_sign_peek(int scene, float x, float z, s16 facing)
 {
     (void)scene; (void)x; (void)z; (void)facing;
+    return 0;
+}
+int text_sign_attention_get(int scene, int i, float *x, float *y, float *z, float *focus_y)
+{
+    (void)scene; (void)i; (void)x; (void)y; (void)z; (void)focus_y;
     return 0;
 }
 
