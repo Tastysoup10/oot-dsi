@@ -225,9 +225,9 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 
             glMaterialf(GL_AMBIENT, RGB15((batch->r * ambient_r) >> 11, (batch->g * ambient_g) >> 11,
                                           (batch->b * ambient_b) >> 11));
             glMaterialf(GL_DIFFUSE, diffuse);
-            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1 | POLY_FOG);
         } else {
-            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FOG);
         }
 
         glCallList(batch_lists[b]);

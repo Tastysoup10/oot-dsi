@@ -33,6 +33,7 @@ typedef struct {
     u8 kind, cull, lit, alpha;
     u8 r, g, b;         // material colour for lit batches
     u16 first, count;   // vertex range
+    u8 scroll;          // 0 none, 1 fast / 2 slow texture scroll (water)
 } SceneBatch;
 
 typedef struct {
@@ -72,6 +73,12 @@ int scene_init(void);
 
 // Spawn point (world units, binary-angle yaw).
 void scene_spawn(float *x, float *y, float *z, s16 *yaw);
+
+// Hardware fog in the sky colour, from about 1000 world units to the far plane.
+void scene_setup_fog(void);
+
+// OOT's 20 Hz game-frame counter, which drives the water's texture scroll.
+void scene_set_frame(u32 game_frames);
 
 // Sky colour and lights 0/1 from the scene's daytime light settings. Call
 // after loading the camera matrix so light directions are in world space.

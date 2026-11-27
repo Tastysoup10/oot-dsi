@@ -15,6 +15,7 @@
 #include "scene.h"
 #include "oot_camera.h"
 #include "player.h"
+#include "music.h"
 
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
@@ -186,6 +187,7 @@ int main(void)
         link_model_set_ambient(ar, ag, ab);
         const rgb sky = scene_sky_color();
         glClearColor(sky & 31, (sky >> 5) & 31, (sky >> 10) & 31, 31);
+        scene_setup_fog();
     }
 #if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 2
     if (use_scene) { sx = -29.0f; sy = -80.0f; sz = 964.0f; syaw = 0; }  // facing Link's house ladder
@@ -193,6 +195,8 @@ int main(void)
     player_init(&player, sx, sy, sz, syaw);
     OotCamera cam;
     oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    if (music_available())
+        music_start();          // Kokiri Forest's theme, from the converted sequence
     int sim_step = 0;        // 60 Hz simulation steps; the camera runs on every third (20 Hz)
     int camera_recenter = 0; // L pressed since the last camera update
 
@@ -246,6 +250,7 @@ int main(void)
                 camera_recenter = 0;
             }
         }
+        music_update(steps);
         const u32 t_update = cpuGetTiming();
 
         if (++frame_counter % 6 == 0) {
@@ -266,8 +271,8 @@ int main(void)
             STATUS(12, "Polygons %d / 2048", polygons);
             STATUS(13, "Vertices %d / 6144", vertices);
             if (use_link)
-                STATUS(14, "%s: %s", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
-                       player_state_name(&player));
+                STATUS(14, "%s: %s  music %d", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
+                       player_state_name(&player), music_voices_active());
             else
                 STATUS(14, "Placeholder: %s", player_state_name(&player));
             STATUS(15, "ms x10 upd %d txt %d scn %d lnk %d", (int)(phase_us[0] / 100),
@@ -287,6 +292,7 @@ int main(void)
                   0.0f, 1.0f, 0.0f);
         // Lights are set after the camera so their directions are in world space.
         if (use_scene) {
+            scene_set_frame((u32)(sim_step / 3));
             scene_apply_lights();
             float fx = at[0] - eye[0], fy = at[1] - eye[1], fz = at[2] - eye[2];
             const float len = sqrtf(fx * fx + fy * fy + fz * fz);

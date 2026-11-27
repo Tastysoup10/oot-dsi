@@ -105,9 +105,44 @@ static inline u32 pack_normal(int x, int y, int z)
            ((u32)((z * 4) & 0x3FF) << 20);
 }
 
+static u32 game_frames;
+
+void scene_set_frame(u32 frames) { game_frames = frames; }
+
+void scene_setup_fog(void)
+{
+    // W-buffered depth reaches the fog unit as roughly 8 per DS unit
+    // (W is 20.12, the fog compares depth >> 9). Each of the 32 table entries
+    // covers 0x400 >> FOG_SHIFT of those: with shift 5 that is 32, i.e. 4 DS
+    // units (~164 world units), so the table spans ~5200 world units.
+    const rgb fog = scene_sky_color();
+    glEnable(GL_FOG);
+    glFogShift(5);
+    glFogOffset(195);                 // ~1000 world units from the camera
+    glFogColor(fog & 31, (fog >> 5) & 31, (fog >> 10) & 31, 31);
+    for (int i = 0; i < 32; i++)
+        glFogDensity(i, i * 110 / 31);
+}
+
+// Scene_DrawConfigKokiriForest scrolls the render tile of segments 0x08/0x09
+// by (127 - frames % 128, frames * speed % 128) in 10.2 texel units. Texture
+// coordinates go through the texture matrix, whose translation is applied
+// x 1/16 to 1.11.4 coordinates: one texel is 1 << 16.
+static void set_texture_scroll(int scroll)
+{
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    if (scroll) {
+        const int uls = 127 - (int)(game_frames % 128);
+        const int ult = (int)((game_frames * (scroll == 1 ? 10 : 1)) % 128);
+        glTranslatef32(-(uls << 14), -(ult << 14), 0);   // -(uls / 4) texels
+    }
+    glMatrixMode(GL_MODELVIEW);
+}
+
 static void draw_batch(const SceneBatch *b)
 {
-    u32 fmt = POLY_RENDER_FAR_POLYS;
+    u32 fmt = POLY_RENDER_FAR_POLYS | POLY_FOG;
     fmt |= b->cull == SCENE_CULL_BACK ? POLY_CULL_BACK
          : b->cull == SCENE_CULL_FRONT ? POLY_CULL_FRONT : POLY_CULL_NONE;
     if (b->kind == SCENE_KIND_TRANSLUCENT || b->kind == SCENE_KIND_DECAL)
@@ -133,7 +168,9 @@ static void draw_batch(const SceneBatch *b)
         glBindTexture(0, 0);
     }
 
+    if (b->scroll) set_texture_scroll(b->scroll);
     glCallList(batch_lists[b - scene_batches]);
+    if (b->scroll) set_texture_scroll(0);
 }
 
 // View-frustum culling of clusters. The DS hardware already discards
@@ -336,6 +373,17 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
             }
         }
     }
+    // Props' collision cylinders (bushes, rocks, signs...): push out sideways
+    // when the heights overlap (y is checked WALL_HEIGHT above the feet).
+    for (int i = 0; i < SCENE_CYLINDER_COUNT; i++) {
+        const s16 *c = scene_cylinders[i];
+        if (y < c[1] - 10 || y - 22 > c[1] + c[4]) continue;
+        const float dx = *px - c[0], dz = *pz - c[2];
+        const float dist = sqrtf(dx * dx + dz * dz), min = c[3] + radius;
+        if (dist >= min || dist < 0.01f) continue;
+        *px = c[0] + dx / dist * min;
+        *pz = c[2] + dz / dist * min;
+    }
 }
 
 int scene_camera_clip(const float at[3], float eye[3])
@@ -388,6 +436,8 @@ int scene_triangle_count(void) { return 0; }
 int scene_init(void) { return 1; }
 void scene_spawn(float *x, float *y, float *z, s16 *yaw) { *x = *y = *z = 0.0f; *yaw = 0; }
 void scene_apply_lights(void) {}
+void scene_setup_fog(void) {}
+void scene_set_frame(u32 game_frames) { (void)game_frames; }
 rgb scene_sky_color(void) { return RGB15(4, 6, 12); }
 void scene_ambient(u8 *r, u8 *g, u8 *b) { *r = *g = *b = 128; }
 int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float w)

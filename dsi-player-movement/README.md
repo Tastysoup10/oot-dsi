@@ -96,6 +96,30 @@ When the header is present:
 
 Not converted yet: the skybox, fog, animated materials (the runtime-supplied segments `0x08`, `0x09` and `0x0B`), actors (Kokiri, signs, grass), water, and room loading/unloading. All rooms are always resident.
 
+## Optional: music
+
+`source/music.c` plays an OOT music sequence on the DS sound hardware. Generate it from the repository root:
+
+`python scripts/convert_music.py --preview-wav extracted/kokiri_preview.wav`
+
+This writes `source/music_model.h` (gitignored). The default is Kokiri Forest's theme (`Sequence_60`, `NA_BGM_KOKIRI`).
+
+- **The converter**
+  - Rebuilds the sequence's bytecode from the disassembly in the extraction.
+  - Runs it through a reimplementation of the game's sequence player (`seqplayer.c`): sequence, channel and layer scripts, I/O ports, calls and loops, note delay/velocity/gate and transposition.
+  - Flattens the result into timed events. The loop comes from where the sequence script jumps back: an intro, then the loop repeating.
+  - Exports the instruments of Soundfont 15: key-split samples, envelopes and release rates.
+  - Exports the samples as 16-bit PCM with their loop points. Samples whose highest note would need more than the DS's 65,535 Hz are halved in rate.
+- **On the DS**, notes are played on the 16 hardware sound channels:
+  - pitch `rate * 2^((note - root)/12)`
+  - the game's envelope rules: 1/80 s units and squared levels
+  - release rates from `adsrDecayTable`
+  - channel and sequence volume, and pan
+  - tempo of 48 tatums per beat
+- **`--preview-wav`** renders the converted song with the same rules, so it can be checked on a PC.
+
+Not reproduced yet: vibrato, reverb, portamento, drums (Kokiri Forest uses none), and the game's note-priority rules. The oldest voice is stolen when all 16 channels are busy. The ROM grows to about 1.4 MB with the samples; converting them to IMA-ADPCM would shrink them about 4x.
+
 ## Performance
 
 The DS ARM9 has no FPU, so CPU time matters. Measured in melonDS in DS mode (67 MHz) in Kokiri Forest, one frame takes about 5 ms against a 16.7 ms budget:

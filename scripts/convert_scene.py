@@ -92,10 +92,25 @@ class SceneConverter:
         self.chunks = []
         self.source_chunks = 0
         self.warnings = set()
+        self.cylinders = []      # prop colliders: (x, y, z, radius, height)
+        self.prop_count = 0
+        self._index = None
+
+    def find(self, name):
+        """Path of an extracted .inc.c by symbol name: the scene's own files
+        first, then any object (props use gameplay_keep, object_kanban...)."""
+        path = self.dir / (name + ".inc.c")
+        if path.exists():
+            return path
+        if self._index is None:
+            self._index = {f.name[:-len(".inc.c")]: f for f in self.root.glob("assets/objects/*/*.inc.c")}
+        if name not in self._index:
+            raise SystemExit("extracted file not found: " + name)
+        return self._index[name]
 
     def vertices(self, name):
         if name not in self.vtx_cache:
-            self.vtx_cache[name] = parse_vtx(read_inc(self.dir / (name + ".inc.c")))
+            self.vtx_cache[name] = parse_vtx(read_inc(self.find(name)))
         return self.vtx_cache[name]
 
     def texture(self, name, alpha_mode, tlut):
@@ -135,15 +150,17 @@ class SceneConverter:
         return self.textures[key]
 
     # -- display lists -----------------------------------------------------
-    def convert_dl(self, name, translucent_pass):
+    def convert_dl(self, names, translucent_pass, overrides=None):
         state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
                  "prim": (1.0, 1.0, 1.0), "prim_a": 1.0, "env": (1.0, 1.0, 1.0), "env_a": 1.0,
                  "lit": False, "texgen": False, "cull": CULL_BACK, "mode": ["G_RM_AA_ZB_OPA_SURF"],
                  "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_WRAP", "cmt": "G_TX_WRAP",
-                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None}
+                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "scroll": 0, "xform": None}
+        state.update(overrides or {})
         buf = [None] * VTX_BUFFER
         current = {}
-        self._run(parse_dl(read_inc(self.dir / (name + ".inc.c"))), buf, state, name, current)
+        for name in ([names] if isinstance(names, str) else names):
+            self._run(parse_dl(read_inc(self.find(name))), buf, state, name, current)
         out = list(current.values())
         for b in out:
             if translucent_pass and b["kind"] == KIND_OPAQUE:
@@ -162,11 +179,12 @@ class SceneConverter:
             lit_rgb, _ = eval_combiner(state["combine"], (1.0,) * 3, state["prim"], state["env"],
                                        state["prim_a"], state["env_a"], 1.0)
             lit_rgb = tuple(round(c * 255) for c in lit_rgb)
-        key = (tex, flags, kind, state["cull"], state["lit"], lit_rgb)
+        scroll = state["scroll"] if tex is not None else 0
+        key = (tex, flags, kind, state["cull"], state["lit"], lit_rgb, scroll)
         if key not in current:
             current[key] = {"tex": -1 if tex is None else tex, "flags": flags, "kind": kind,
                             "cull": state["cull"], "lit": state["lit"], "rgb": lit_rgb or (255, 255, 255),
-                            "alphas": [], "verts": []}
+                            "scroll": scroll, "alphas": [], "verts": []}
         return current[key]
 
     def _run(self, cmds, buf, state, name, current):
@@ -178,6 +196,8 @@ class SceneConverter:
                 src = self.vertices(arr)
                 for k in range(n):
                     x, y, z, s, t, a, b, c, al = src[start + k]
+                    if state["xform"]:
+                        (x, y, z), (a, b, c) = state["xform"](x, y, z, a, b, c, state["lit"])
                     buf[v0 + k] = {"pos": (x, y, z), "s": s * state["scale_s"] / 65536.0,
                                    "t": t * state["scale_t"] / 65536.0, "abc": (a, b, c), "al": al,
                                    "lit": state["lit"]}
@@ -215,11 +235,13 @@ class SceneConverter:
                 state["shift_s"] = 0 if "NOLOD" in rest[4] else num(rest[4])
                 state["shift_t"] = 0 if "NOLOD" in rest[5] else num(rest[5])
                 state["uls"] = state["ult"] = 0
+                state["scroll"] = 0
             elif macro in ("gsDPLoadTLUT_pal256", "gsDPLoadTLUT_pal16"):
                 state["tlut"] = args[-1]
             elif macro == "gsDPSetTileSize":
                 if args[0] in ("G_TX_RENDERTILE", "0"):
                     state["uls"], state["ult"] = num(args[1]), num(args[2])
+                    state["scroll"] = 0
             elif macro == "gsSPTexture":
                 state["scale_s"], state["scale_t"] = num(args[0]), num(args[1])
                 state["tex_on"] = args[-1] == "G_ON"
@@ -254,10 +276,45 @@ class SceneConverter:
                     state["cull"] = CULL_FRONT if on else (CULL_NONE if state["cull"] == CULL_FRONT else state["cull"])
             elif macro == "gsSPDisplayList":
                 if args[0].startswith("0x"):
-                    continue  # runtime segment (animated materials): not converted
-                self._run(parse_dl(read_inc(self.dir / (args[0] + ".inc.c"))), buf, state, args[0], current)
+                    # Segments the scene draw config fills in each frame
+                    # (Scene_DrawConfigKokiriForest): 0x08/0x09 scroll the
+                    # render tile (fast / slow water), 0x0A/0x0B set the
+                    # environment colour to grey 128 with alpha 128 / 50.
+                    seg = num(args[0]) >> 24
+                    if seg in SEGMENT_SCROLL:
+                        state["scroll"] = SEGMENT_SCROLL[seg]
+                    elif seg in SEGMENT_ENV:
+                        state["env"], state["env_a"] = (128 / 255.0,) * 3, SEGMENT_ENV[seg] / 255.0
+                    continue
+                self._run(parse_dl(read_inc(self.find(args[0]))), buf, state, args[0], current)
             elif macro == "gsSPEndDisplayList":
                 return
+
+    # -- props ---------------------------------------------------------------
+    def convert_props(self, room_name):
+        """Bake the room's static prop actors into its geometry."""
+        files = [f for f in sorted(self.dir.glob(room_name + "_*_ActorEntryList.inc.c")) if "AltHeaders" not in f.name]
+        if not files:
+            return []
+        pat = (r"(ACTOR_\w+),\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*pos\s*\{\s*" +
+               NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*rot\s*" + NUM + r",\s*//\s*params")
+        out = []
+        for m in re.finditer(pat, read_inc(files[0])):
+            g = m.groups()
+            prop = prop_for(g[0], num(g[7]) & 0xFFFF)
+            if not prop:
+                continue
+            dls, scale, collider = prop
+            pos = tuple(num(v) for v in g[1:4])
+            rot = tuple(num(v) for v in g[4:7])
+            # Gfx_SetupDL_25Opa: lit, back-face culled, opaque, TEXEL0 * SHADE.
+            overrides = {"lit": True, "combine": combine_mode(["G_CC_MODULATEIDECALA", "G_CC_PASS2"]),
+                         "xform": actor_xform(pos, rot, scale)}
+            out.extend(b for b in self.convert_dl(dls, False, overrides) if b["verts"])
+            if collider:
+                self.cylinders.append(pos + collider)
+            self.prop_count += 1
+        return out
 
     # -- rooms ---------------------------------------------------------------
     def convert_room(self, room_name, room_index):
@@ -275,6 +332,7 @@ class SceneConverter:
                 if dl != "NULL":
                     batches.extend(b for b in self.convert_dl(dl, translucent) if b["verts"])
             self.source_chunks += 1
+        batches.extend(self.convert_props(room_name))
         # The game's chunks are large (up to ~1200 units radius); regroup the
         # room's triangles into compact clusters so the DS only sends geometry
         # that can be in view.
@@ -286,6 +344,58 @@ class SceneConverter:
 
 
 CLUSTER_SIZE = 800  # world units per cluster cell in x and z (child Link is ~45 tall)
+
+# Scene_DrawConfigKokiriForest segments (see the gsSPDisplayList handler).
+SEGMENT_SCROLL = {0x08: 1, 0x09: 2}   # SceneBatch.scroll: 1 fast (10/frame), 2 slow (1/frame)
+SEGMENT_ENV = {0x0A: 128, 0x0B: 50}   # environment alpha
+
+
+def prop_for(actor, params):
+    """Static props: (display lists, scale, collider (radius, height) or None).
+    From the actors' Init/Draw functions and collider data in the decompilation."""
+    bush = (["gFieldBushDL"], 0.4, (12, 44))             # En_Kusa / Obj_Hana
+    rock = (["gFieldKakeraDL"], 0.1, (10, 18))           # En_Ishi small / Obj_Hana
+    if actor == "ACTOR_EN_KUSA":
+        return bush if params & 3 == 0 else None
+    if actor == "ACTOR_EN_ISHI":
+        return rock if params & 1 == 0 else (["gSilverRockDL"], 0.4, (55, 70))
+    if actor == "ACTOR_OBJ_HANA":
+        return [(["gHanaDL"], 0.01, None), rock, bush, None][params & 3]
+    if actor == "ACTOR_EN_KANBAN":
+        return (["object_kanban_DL_000C30", "gSignRectangularDL"], 0.01, (20, 50))
+    if actor == "ACTOR_EN_A_OBJ":                         # z_en_a_keep.c sDLists
+        t = params & 0xFF
+        return {7: (["gGrassBladesDL"], 0.01, None), 8: (["gTreeStumpDL"], 0.01, (25, 60)),
+                9: (["gSignRectangularDL"], 0.01, (25, 60)),
+                10: (["gSignDirectionalDL"], 0.01, (25, 60))}.get(t)
+    if actor == "ACTOR_EN_GS":
+        return (["gGossipStoneMaterialDL", "gGossipStoneDL"], 0.1, (21, 48))
+    return None
+
+
+def actor_xform(pos, rot, scale):
+    """Matrix_SetTranslateRotateYXZ(pos, rot) then Matrix_Scale(scale), for
+    positions; normals get the rotation only."""
+    k = math.pi / 32768.0
+    cy, sy = math.cos(rot[1] * k), math.sin(rot[1] * k)
+    cx, sx = math.cos(rot[0] * k), math.sin(rot[0] * k)
+    cz, sz = math.cos(rot[2] * k), math.sin(rot[2] * k)
+
+    def rotate(x, y, z):
+        x, y = x * cz - y * sz, x * sz + y * cz          # Rz
+        y, z = y * cx - z * sx, y * sx + z * cx          # Rx
+        x, z = x * cy + z * sy, -x * sy + z * cy         # Ry
+        return x, y, z
+
+    def xf(x, y, z, a, b, c, lit):
+        rx, ry, rz = rotate(x * scale, y * scale, z * scale)
+        p = (int(round(pos[0] + rx)), int(round(pos[1] + ry)), int(round(pos[2] + rz)))
+        if lit:
+            na, nb, nc = (v - 256 if v > 127 else v for v in (a, b, c))
+            na, nb, nc = rotate(na, nb, nc)
+            return p, tuple(int(round(max(-127, min(127, v)))) & 0xFF for v in (na, nb, nc))
+        return p, (a, b, c)
+    return xf
 
 
 def split_into_clusters(batches):
@@ -300,7 +410,7 @@ def split_into_clusters(batches):
             key = tuple(int(math.floor(sum(v["pos"][a] for v in tri) / 3.0 / CLUSTER_SIZE)) for a in (0, 2))
             parts = cells.setdefault(key, {})
             # Merge batches with identical materials within a cluster.
-            mkey = (b["tex"], b["flags"], b["kind"], b["cull"], b["lit"], b["rgb"])
+            mkey = (b["tex"], b["flags"], b["kind"], b["cull"], b["lit"], b["rgb"], b["scroll"])
             if mkey not in parts:
                 nb = dict(b)
                 nb["verts"] = []
@@ -373,9 +483,9 @@ def write_header(path, conv, scene, col, spawn, light):
                 v["c"][0], v["c"][1], v["c"][2]))
         alpha = sum(b["alphas"]) / len(b["alphas"]) if b["alphas"] else 1.0
         a31 = 31 if b["kind"] in (KIND_OPAQUE, KIND_CUTOUT) else max(1, min(30, round(alpha * 31)))
-        blines.append("    {%2d, 0x%05X, %d, %d, %d, %2d, %3d, %3d, %3d, %5d, %5d}," % (
+        blines.append("    {%2d, 0x%05X, %d, %d, %d, %2d, %3d, %3d, %3d, %5d, %5d, %d}," % (
             b["tex"], b["flags"], b["kind"], b["cull"], 1 if b["lit"] else 0, a31,
-            b["rgb"][0], b["rgb"][1], b["rgb"][2], b["first"], len(b["verts"])))
+            b["rgb"][0], b["rgb"][1], b["rgb"][2], b["first"], len(b["verts"]), b["scroll"]))
     for c in conv.chunks:
         clines.append("    {%d, %d, %d, %d, %d, %d, %d}," % (c["c"] + (c["r"], c["first"], c["count"], c["room"])))
     # Textures
@@ -457,7 +567,7 @@ static const SceneVertex scene_vertices[SCENE_VERTEX_COUNT] = {
 };
 
 static const SceneBatch scene_batches[SCENE_BATCH_COUNT] = {
-    // texture, wrap/flip bits, kind, cull, lit, alpha, r, g, b, first vertex, count
+    // texture, wrap/flip bits, kind, cull, lit, alpha, r, g, b, first vertex, count, scroll
 %s
 };
 
@@ -488,13 +598,21 @@ static const u16 scene_grid_polys[%d] = {
 %s
 };
 
+// Static props' collision cylinders: x, y, z, radius, height.
+#define SCENE_CYLINDER_COUNT %d
+static const s16 scene_cylinders[%d][5] = {
+%s
+};
+
 #endif
 """ % (scene, scene, len(conv.chunks), len(conv.batches), len(vlines), len(conv.texture_data), len(vlines) // 3,
        spawn[0], spawn[1], spawn[2], spawn[3], DAY_LIGHT_SETTING,
        *light["ambient"], *light["l1dir"], *light["l1col"], *light["l2dir"], *light["l2col"], *light["fog"],
        "\n\n".join(ttext), ramp, "\n".join(ttable), "\n".join(vlines), "\n".join(blines), "\n".join(clines),
        len(polys), poly_total, len(vtx), len(polys), minx, minz, GRID_SHIFT, gw, gh,
-       "\n".join(pv), "\n".join(pp), rows(starts), max(1, len(flat)), rows(flat or [0]))
+       "\n".join(pv), "\n".join(pp), rows(starts), max(1, len(flat)), rows(flat or [0]),
+       len(conv.cylinders), max(1, len(conv.cylinders)),
+       "\n".join("    {%d, %d, %d, %d, %d}," % c for c in conv.cylinders) or "    {0, 0, 0, 0, 0},")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return {"grid": (gw, gh), "grid_entries": len(flat)}
@@ -606,6 +724,8 @@ def main():
     print("collision: %d polygons of %d, grid %dx%d, %d cell entries" % (
         len(col[1]), col[2], info["grid"][0], info["grid"][1], info["grid_entries"]))
     print("spawn: (%d, %d, %d) yaw 0x%04X" % (spawn[0], spawn[1], spawn[2], spawn[3] & 0xFFFF))
+    print("props: %d baked in, %d collision cylinders; scrolling batches: %d" % (
+        conv.prop_count, len(conv.cylinders), sum(1 for b in conv.batches if b["scroll"])))
     print("wrote", args.out)
     if args.preview:
         write_preview(args.preview, conv, spawn)

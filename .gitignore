@@ -11,3 +11,4 @@ link_child_model.h
 dsi-*/build/
 __pycache__/
 scene_model.h
+music_model.h
