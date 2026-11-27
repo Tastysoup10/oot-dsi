@@ -4,7 +4,7 @@ An independent research and homebrew engineering project investigating whether a
 
 This repository is separate from [ZeldaRET/oot](https://github.com/zeldaret/oot). ZeldaRET's repository is the reference for understanding the original game's reconstructed source; this repository is where DSi-specific research, experiments, and original port code will live.
 
-> **Status: Research / feasibility stage.** No playable port exists yet. The first milestone is to understand the reference codebase and validate a small DSi graphics/input/audio test.
+> **Status: Research prototype.** This is not a playable port. The [`dsi-player-movement/`](dsi-player-movement/) prototype runs on DSi hardware: child Link, converted from your own ROM, explores Kokiri Forest with OOT's controls and camera, and the area's music plays. See [Current progress](#current-progress).
 
 ## Project principles
 
@@ -39,6 +39,20 @@ This is a general-purpose custom-model import milestone, not an extractor for Ni
 - The reference project explains that it reconstructs the game's source code and is not itself a PC port.
 - Its build process requires a prior game copy to extract assets. Do not upload ROMs or extracted assets to this repository.
 
-## Current first milestone
+## Current progress
 
-Set up a Codespace, clone the reference repository beside this repository, and generate a source inventory. Then map the original engine's major systems before choosing a porting architecture.
+Everything below is native DS code (not emulation), tested on DSi hardware. Game data comes only from your own ROM, converted locally:
+- **Extraction**: ZeldaRET's `make setup VERSION=ntsc-1.2` extracts the ROM to `extracted/ntsc-1.2/` (gitignored).
+- **Converters** in [`scripts/`](scripts/) turn the extraction into C headers. The headers are gitignored and never committed:
+  - `convert_link_child.py`: child Link's skinned model, textures, face, and 30 animations
+  - `convert_scene.py`: Kokiri Forest's rooms, textures, collision, props, and animated water
+  - `convert_music.py`: Kokiri Forest's music, by running the game's sequence data through a reimplementation of its sequence player
+- **The prototype** [`dsi-player-movement/`](dsi-player-movement/) contains:
+  - OOT's player state machine: running, rolling, Z-targeting, the sword, automatic jumps, ledges, ladders and vines
+  - OOT's `Camera_Normal1` camera, with camera collision
+  - frustum culling, fog, texture scrolling and 60 fps rendering
+  - a 16-channel sequenced music player
+
+Its [README](dsi-player-movement/README.md) has the build steps and details. Without the generated headers, the prototype still builds with a placeholder rig and flat terrain, which is what CI builds.
+
+**Next**: the Kokiri, Mido and Saria (animated actors), more music, and loading other areas.

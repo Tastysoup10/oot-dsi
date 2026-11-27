@@ -19,7 +19,7 @@ The controls follow child Link's controls in Ocarina of Time:
 
 There is no jump button, as in the original. In Kokiri Forest (when the scene has been generated), Link also:
 - jumps automatically when he runs off a ledge, and falls and lands when he walks off one
-- hops up ledges 18–27 units high, and pulls himself up ledges up to 71 units high
+- hops up ledges 18â€“27 units high, and pulls himself up ledges up to 71 units high
 - climbs ladders and vines: push into one to grab it, then D-pad up/down (and left/right on vines), and climb off at the top or bottom
 - voids out (returns to the entrance) if he falls out of the map
 
@@ -71,9 +71,10 @@ The root translation is scaled by 0.64, as the game does for child Link. A `.nds
 `python scripts/convert_scene.py --preview scene_preview.png`
 
 This writes `source/scene_model.h` (gitignored). The default scene is Kokiri Forest (`overworld/spot04`), and it contains:
-- all 3 rooms: 28 cullable chunks and 2,060 triangles
-- 54 textures, about 110 KiB of VRAM bank B
-- the collision mesh: 1,372 solid polygons in a 256-unit grid
+- all 3 rooms: 28 chunks split into 76 cullable clusters, 2,659 triangles
+- 61 textures, 125 KiB of VRAM bank B
+- the collision mesh: 1,661 solid polygons in a 256-unit grid
+- 42 static props (signs, rocks, fences and similar actors) baked into the room geometry, each with a collision cylinder
 - the entrance-0 spawn point and the daytime light settings
 - each collision polygon's wall type, so ladders and vines are recognised
 
@@ -81,7 +82,7 @@ The preview is a top-down render, with the spawn point marked in red.
 
 When the header is present:
 - Link spawns at entrance 0 and the flat test terrain is replaced.
-- View-frustum culling: the converter regroups each room's triangles into compact clusters (800-unit cells; 76 clusters for Kokiri Forest), each with a tight bounding sphere. Every frame, each sphere is tested against the view frustum: left, right, top and bottom planes of the 60° × 77° view, plus near and far (zFar 5800). Clusters entirely outside are not sent. The DS hardware then clips individual off-screen triangles and back faces, and only what remains counts towards the 2048 polygons. The bottom screen shows the triangles sent against the total.
+- View-frustum culling: the converter regroups each room's triangles into compact clusters (800-unit cells; 76 clusters for Kokiri Forest), each with a tight bounding sphere. Every frame, each sphere is tested against the view frustum: left, right, top and bottom planes of the 60Â° Ã— 77Â° view, plus near and far (zFar 5800). Clusters entirely outside are not sent. The DS hardware then clips individual off-screen triangles and back faces, and only what remains counts towards the 2048 polygons. The bottom screen shows the triangles sent against the total.
 - Materials map to DS polygon attributes:
   - N64 back-face culling maps to DS culling.
   - Opaque surfaces and `TEX_EDGE` cut-outs (1-bit texture alpha) are drawn first, then translucent and decal (`ZB_OVL`, depth-test-equal) surfaces.
@@ -92,9 +93,13 @@ When the header is present:
   - Walls are pushed out against a 15-unit cylinder.
   - Without a floor below, Link falls under gravity (-1.0 per frame, capped at -20).
   - Polygons flagged as passable by actors are ignored.
-- The bottom screen shows the hardware polygon and vertex RAM use against the DS limits of 2048 and 6144. Kokiri Forest uses about 850–1450 polygons with Link included.
+  - Props push Link out of their collision cylinders.
+- Camera collision: the camera is pulled in front of any wall between it and Link (rayâ€“triangle tests), skipping polygons the game flags as ignored by the camera.
+- Fog: DS hardware fog with the scene's fog colour, fading geometry into the sky colour with distance.
+- Animated materials: the segments the game fills in at runtime are supplied by the converter and the renderer. Segments `0x08` and `0x09` scroll their textures (the water and waterfalls) with the texture matrix, and `0x0A`/`0x0B` supply the environment colours.
+- The bottom screen shows the hardware polygon and vertex RAM use against the DS limits of 2048 and 6144. Kokiri Forest uses about 850â€“1550 polygons with Link included.
 
-Not converted yet: the skybox, fog, animated materials (the runtime-supplied segments `0x08`, `0x09` and `0x0B`), actors (Kokiri, signs, grass), water, and room loading/unloading. All rooms are always resident.
+Not converted yet: the skybox, animated actors (the Kokiri, Mido and Saria), grass and bushes that can be cut, and room loading/unloading. All rooms are always resident. The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
 
 ## Optional: music
 
@@ -109,16 +114,21 @@ This writes `source/music_model.h` (gitignored). The default is Kokiri Forest's 
   - Runs it through a reimplementation of the game's sequence player (`seqplayer.c`): sequence, channel and layer scripts, I/O ports, calls and loops, note delay/velocity/gate and transposition.
   - Flattens the result into timed events. The loop comes from where the sequence script jumps back: an intro, then the loop repeating.
   - Exports the instruments of Soundfont 15: key-split samples, envelopes and release rates.
-  - Exports the samples as 16-bit PCM with their loop points. Samples whose highest note would need more than the DS's 65,535 Hz are halved in rate.
+  - Exports the samples as 16-bit PCM with their loop points. The WAV loop end is inclusive. Loops are kept word-aligned for the DS without changing what plays, by padding before the loop or repeating an odd-length loop twice. Samples whose highest note would need more than the DS's 65,535 Hz are halved in rate.
 - **On the DS**, notes are played on the 16 hardware sound channels:
   - pitch `rate * 2^((note - root)/12)`
-  - the game's envelope rules: 1/80 s units and squared levels
-  - release rates from `adsrDecayTable`
+  - the game's envelope rules: the envelope advances on every audio tick (3 per frame, 180 per second), point delays are in 1/240 s units, and levels are squared
+  - release rates from `adsrDecayTable`, applied per tick
   - channel and sequence volume, and pan
   - tempo of 48 tatums per beat
 - **`--preview-wav`** renders the converted song with the same rules, so it can be checked on a PC.
 
-Not reproduced yet: vibrato, reverb, portamento, drums (Kokiri Forest uses none), and the game's note-priority rules. The oldest voice is stolen when all 16 channels are busy. The ROM grows to about 1.4 MB with the samples; converting them to IMA-ADPCM would shrink them about 4x.
+- **Voices**: a note gives its channel back as soon as it is silent. When all 16 channels are busy, the quietest voice is taken, preferring ones already releasing. With the correct envelope timing, Kokiri Forest peaks at 16 voices, and the few notes that are cut are nearly silent.
+- **Mixing**: the DS mixer clips once the channels together exceed one full-volume channel. Kokiri Forest's mix peaks at about 2.7Ã— that, so every voice is scaled by `MIX_GAIN` (0.38).
+
+Tested on DSi hardware, where it sounds right. In melonDS it can sound rough; set its audio interpolation to Cubic and its bit depth to 16-bit.
+
+Not reproduced yet: vibrato, reverb, portamento, drums (Kokiri Forest uses none), and the game's note-priority rules. Only one sequence is converted at a time, and it plays everywhere. The ROM grows to about 1.5 MB with the samples; converting them to IMA-ADPCM would shrink them about 4x.
 
 ## Performance
 
@@ -140,4 +150,6 @@ The first status line shows DS/DSi mode, CPU time per frame, fps, and the number
 
 The GitHub Actions workflow builds this alongside the earlier graphics prototypes. Download the `oot-dsi-3d-test` artifact and look inside `dsi-player-movement/` for `oot_dsi_player_movement.nds`.
 
-A successful CI build confirms compilation only. Test on actual DSi hardware to verify controls, camera tracking, jump behavior, and the procedural walk/run animation.
+A successful CI build confirms compilation only, because CI has no game data: it builds the placeholder rig and flat terrain, without music. Build locally with the generated headers to get Link, Kokiri Forest and the music.
+
+Tested on DSi hardware with the generated headers: the controls, camera and camera collision, Link's model, textures, face and animations, Kokiri Forest with culling, fog, water and props, ledges and ladders, the sword, and the music.
