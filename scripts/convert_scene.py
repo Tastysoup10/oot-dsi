@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
-"""Convert an OOT scene from a local ZeldaRET extraction into a libnds header.
+"""Convert OOT scenes from a local ZeldaRET extraction into a libnds header.
 
-Reads the room meshes, textures, collision, spawn point and lighting of one
-scene from `extracted/<version>/assets/scenes/...` and writes a header for the
-dsi-player-movement prototype (default: Kokiri Forest, `spot04`):
+Reads scenes from `extracted/<version>/assets/scenes/...` and writes one
+header for the dsi-player-movement prototype. The default set is Kokiri Forest
+(`spot04`) and the six buildings it leads into.
 
-  * every room's cullable mesh chunks (bounding sphere + opaque/translucent
-    triangle batches) with vertex colours or normals and texture coordinates,
-  * textures as DS direct-colour (A1BGR5) images,
-  * the collision mesh with a 2D grid for fast floor/wall queries,
-  * the first player spawn point and the daytime environment light settings.
+For the 3D scene (Kokiri Forest, whose rooms are cullable meshes):
+  * every room's mesh chunks (bounding sphere + opaque/translucent triangle
+    batches) with vertex colours or normals and texture coordinates,
+  * textures as DS direct-colour (A1BGR5) images.
+
+For pre-rendered scenes (the houses and the shop, `RoomShapeImageSingle`):
+  * the background JPEG, scaled to 256x192, as the DS rear-plane colour,
+  * the rear-plane depth: the room's depth-only geometry rasterised from the
+    scene's fixed camera, as the game uses it to hide Link behind furniture,
+  * the fixed camera (position, direction, field of view).
+
+For every scene:
+  * the collision mesh with a 2D grid, each polygon's wall type and exit,
+  * every spawn point (position, facing, start mode),
+  * the exit list, resolved to (scene, spawn) within the converted set,
+  * the daytime environment light settings.
 
 The generated header contains Nintendo's game data. It is gitignored and must
 never be committed. This script contains no game data.
 
 Usage:
   python scripts/convert_scene.py [--extracted extracted/ntsc-1.2]
-      [--scene overworld/spot04] [--out dsi-player-movement/source/scene_model.h]
-      [--preview preview.png]
+      [--scenes overworld/spot04,indoors/link_home,...]
+      [--out dsi-player-movement/source/scene_model.h] [--preview preview.png]
 """
 import argparse
 import math
@@ -32,10 +43,29 @@ from convert_link_child import (  # noqa: E402
     NUM, num, read_inc, parse_vtx, parse_dl, png_decode, combine_mode, uses_texel,
     wrap_flags, shift_factor, to_t16, DS_WRAP_S, DS_WRAP_T, DS_FLIP_S, DS_FLIP_T,
 )
+import scene_tools  # noqa: E402
 
 VTX_BUFFER = 32
 GRID_SHIFT = 8           # collision grid cells are 256 world units
-DAY_LIGHT_SETTING = 1    # outdoor scenes: 0 dawn, 1 day, 2 dusk, 3 night
+DAY_LIGHT_SETTING = 1    # outdoor scenes: 0 dawn, 1 day, 2 dusk, 3 night (indoor ones have one)
+
+# The scenes converted by default: Kokiri Forest and the buildings it leads to.
+DEFAULT_SCENES = ["overworld/spot04", "indoors/link_home", "shops/kokiri_shop", "indoors/kokiri_home",
+                  "indoors/kokiri_home3", "indoors/kokiri_home4", "indoors/kokiri_home5"]
+# Entrance names (ENTR_<SCENE>_<spawn>[_<layer>]) to scene folders, from the
+# decompilation's scene table.
+ENTRANCE_SCENES = {
+    "KOKIRI_FOREST": "overworld/spot04", "LINKS_HOUSE": "indoors/link_home", "KOKIRI_SHOP": "shops/kokiri_shop",
+    "KNOW_IT_ALL_BROS_HOUSE": "indoors/kokiri_home", "TWINS_HOUSE": "indoors/kokiri_home3",
+    "MIDOS_HOUSE": "indoors/kokiri_home4", "SARIAS_HOUSE": "indoors/kokiri_home5",
+    "DEKU_TREE": "dungeons/ydan", "LOST_WOODS": "overworld/spot10",
+}
+# Pre-rendered scenes: DS units (world * OOT_TO_DS) and depth settings. The
+# DS projection for them must use the same near/far (exported to the header).
+OOT_TO_DS = 100.0 / 4096.0
+PRERENDER_NEAR = 1.0      # DS units (~41 world units); the cameras are 150+ units away
+PRERENDER_FAR = 64.0
+PRERENDER_BIAS = 2.0      # world units the depth is pushed back (Link's feet on the floor)
 FLOOR_NY = 0.5           # normal.y above this is a floor
 CEILING_NY = -0.8        # normal.y below this is a ceiling; between is a wall
 
@@ -466,14 +496,23 @@ def parse_collision(scene_dir):
     # 4 = climbable (vines), others as in D_80119D90.
     surface_text = read_inc(scene_dir / (base + "_SurfaceTypes.inc.c"))
     wall_types = [int(w) for w in re.findall(r"SURFACETYPE0\([^)]*?WALL_TYPE_(\d+)", surface_text, re.S)]
+    # Exit index (1-based into the scene's exit list; 0 = none).
+    exit_index = [int(e) for e in re.findall(
+        r"SURFACETYPE0\(\s*/\*\s*bgCamIndex\s*\*/\s*-?\d+,\s*/\*\s*exitIndex\s*\*/\s*(\d+)", surface_text)]
+    if len(exit_index) != len(wall_types):
+        raise SystemExit("surface types: %d exit indices for %d wall types" % (len(exit_index), len(wall_types)))
     for poly in polys:
         poly["wall"] = wall_types[poly["type"]] if poly["type"] < len(wall_types) else 0
+        poly["exit"] = exit_index[poly["type"]] if poly["type"] < len(exit_index) else 0
     return vtx, polys, count
 
 
-def write_header(path, conv, scene, col, spawn, light):
-    vtx, polys, poly_total = col
-    # Vertices and batches
+def rows(vals, per=24, fmt="%d"):
+    return "\n".join("    " + ", ".join(fmt % x for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
+
+
+def render_section(conv):
+    """Mesh, textures and clusters of the 3D scene (one per header)."""
     vlines, blines, clines = [], [], []
     for b in conv.batches:
         b["first"] = len(vlines)
@@ -488,68 +527,21 @@ def write_header(path, conv, scene, col, spawn, light):
             b["rgb"][0], b["rgb"][1], b["rgb"][2], b["first"], len(b["verts"]), b["scroll"]))
     for c in conv.chunks:
         clines.append("    {%d, %d, %d, %d, %d, %d, %d}," % (c["c"] + (c["r"], c["first"], c["count"], c["room"])))
-    # Textures
     ttext, ttable = [], []
     for i, t in enumerate(conv.texture_data):
         if t["fmt"] == 1:
             data, ctype, fmt = t["bytes"], "u8", "0x%02X"
         else:
             data, ctype, fmt = t["words"], "u16", "0x%04X"
-        rows = ["    " + ", ".join(fmt % w for w in data[k:k + 16]) + "," for k in range(0, len(data), 16)]
         ttext.append("static const %s scene_tex_%d[%d] __attribute__((aligned(4))) = { // %s\n%s\n};" % (
-            ctype, i, len(data), t["name"], "\n".join(rows)))
+            ctype, i, len(data), t["name"], rows(data, 16, fmt)))
         ttable.append("    {scene_tex_%d, %d, %d, %d}," % (i, t["w"], t["h"], t["fmt"]))
-    # Grey ramp palette for A5I3 textures (BGR555).
     ramp = ", ".join("0x%04X" % ((g << 10) | (g << 5) | g) for g in (round(i * 31 / 7) for i in range(8)))
-    # Collision grid
-    xs = [v[0] for v in vtx]; zs = [v[2] for v in vtx]
-    minx, minz = min(xs) - 1, min(zs) - 1
-    gw = ((max(xs) - minx) >> GRID_SHIFT) + 1
-    gh = ((max(zs) - minz) >> GRID_SHIFT) + 1
-    cells = [[] for _ in range(gw * gh)]
-    for i, p in enumerate(polys):
-        px = [vtx[k][0] for k in p["v"]]; pz = [vtx[k][2] for k in p["v"]]
-        for gz in range((min(pz) - minz) >> GRID_SHIFT, ((max(pz) - minz) >> GRID_SHIFT) + 1):
-            for gx in range((min(px) - minx) >> GRID_SHIFT, ((max(px) - minx) >> GRID_SHIFT) + 1):
-                cells[gz * gw + gx].append(i)
-    starts, flat = [], []
-    for c in cells:
-        starts.append(len(flat))
-        flat.extend(c)
-    starts.append(len(flat))
-    if len(flat) > 65535 or len(polys) > 65535:
-        raise SystemExit("collision grid too large for u16 indices")
-    pv = ["    {%d, %d, %d}," % v for v in vtx]
-    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d, %d}," % (p["v"] + p["ns"] + (p["dist"], p["wall"], 1 if p["nocam"] else 0))
-          for p in polys]
-
-    def rows(vals, per=24):
-        return "\n".join("    " + ", ".join(str(x) for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
-    text = """// GENERATED by scripts/convert_scene.py from a local ZeldaRET extraction (%s).
-// Contains Nintendo game data: DO NOT COMMIT OR DISTRIBUTE.
-#ifndef SCENE_MODEL_H
-#define SCENE_MODEL_H
-
-#define SCENE_NAME "%s"
-#define SCENE_CHUNK_COUNT %d
+    return """#define SCENE_CHUNK_COUNT %d
 #define SCENE_BATCH_COUNT %d
 #define SCENE_VERTEX_COUNT %d
 #define SCENE_TEXTURE_COUNT %d
 #define SCENE_TRI_COUNT %d
-
-// Player spawn (entrance 0): world units and binary-angle yaw.
-#define SCENE_SPAWN_X %d
-#define SCENE_SPAWN_Y %d
-#define SCENE_SPAWN_Z %d
-#define SCENE_SPAWN_YAW %d
-
-// Environment light setting %d (daytime): colours 0-255, directions s8.
-static const u8 scene_ambient_color[3] = { %d, %d, %d };
-static const s8 scene_light1_dir[3] = { %d, %d, %d };
-static const u8 scene_light1_color[3] = { %d, %d, %d };
-static const s8 scene_light2_dir[3] = { %d, %d, %d };
-static const u8 scene_light2_color[3] = { %d, %d, %d };
-static const u8 scene_fog_color[3] = { %d, %d, %d };
 
 %s
 
@@ -575,65 +567,277 @@ static const SceneChunk scene_chunks[SCENE_CHUNK_COUNT] = {
     // centre x, y, z, radius, first batch, batch count, room
 %s
 };
+""" % (len(conv.chunks), len(conv.batches), len(vlines), len(conv.texture_data), len(vlines) // 3,
+       "\n\n".join(ttext), ramp, "\n".join(ttable), "\n".join(vlines), "\n".join(blines), "\n".join(clines))
 
+
+def words(data):
+    data = bytes(data) + b"\0" * (-len(data) % 4)
+    return list(struct.unpack("<%dI" % (len(data) // 4), data))
+
+
+def scene_section(k, sc):
+    """Collision, spawns, exits and (pre-rendered) background of scene k.
+    Returns (arrays text, SceneDef initialiser, stats)."""
+    vtx, polys, poly_total = sc["col"]
+    xs = [v[0] for v in vtx]
+    zs = [v[2] for v in vtx]
+    minx, minz = min(xs) - 1, min(zs) - 1
+    gw = ((max(xs) - minx) >> GRID_SHIFT) + 1
+    gh = ((max(zs) - minz) >> GRID_SHIFT) + 1
+    cells = [[] for _ in range(gw * gh)]
+    for i, poly in enumerate(polys):
+        px = [vtx[j][0] for j in poly["v"]]
+        pz = [vtx[j][2] for j in poly["v"]]
+        for gz in range((min(pz) - minz) >> GRID_SHIFT, ((max(pz) - minz) >> GRID_SHIFT) + 1):
+            for gx in range((min(px) - minx) >> GRID_SHIFT, ((max(px) - minx) >> GRID_SHIFT) + 1):
+                cells[gz * gw + gx].append(i)
+    starts, flat = [], []
+    for c in cells:
+        starts.append(len(flat))
+        flat.extend(c)
+    starts.append(len(flat))
+    if len(flat) > 65535 or len(polys) > 65535:
+        raise SystemExit("collision grid too large for u16 indices")
+    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d, %d, %d}," % (
+        poly["v"] + poly["ns"] + (poly["dist"], poly["wall"], 1 if poly["nocam"] else 0, poly["exit"]))
+        for poly in polys]
+    cyl = sc["cylinders"]
+    pre = "s%d_" % k
+    text = """// ---- Scene %d: %s ----
 // Collision: %d of %d polygons (entity-passable ones dropped).
-#define SCENE_COL_VTX_COUNT %d
-#define SCENE_COL_POLY_COUNT %d
-#define SCENE_GRID_MIN_X %d
-#define SCENE_GRID_MIN_Z %d
-#define SCENE_GRID_SHIFT %d
-#define SCENE_GRID_W %d
-#define SCENE_GRID_H %d
-static const s16 scene_col_vtx[SCENE_COL_VTX_COUNT][3] = {
+static const s16 %scol_vtx[%d][3] = {
 %s
 };
-static const SceneColPoly scene_col_polys[SCENE_COL_POLY_COUNT] = {
-    // vertex indices, normal (x32767), plane distance, wall type (2 ladder, 4 vines)
+static const SceneColPoly %scol_polys[%d] = {
+    // vertex indices, normal (x32767), plane distance, wall type (2 ladder, 4 vines), ignored by camera, exit
 %s
 };
-static const u16 scene_grid_start[SCENE_GRID_W * SCENE_GRID_H + 1] = {
+static const u16 %sgrid_start[%d] = {
 %s
 };
-static const u16 scene_grid_polys[%d] = {
+static const u16 %sgrid_polys[%d] = {
 %s
 };
-
 // Static props' collision cylinders: x, y, z, radius, height.
-#define SCENE_CYLINDER_COUNT %d
-static const s16 scene_cylinders[%d][5] = {
+static const s16 %scylinders[%d][5] = {
+%s
+};
+static const SceneSpawn %sspawns[%d] = {
+    // x, y, z, yaw, start mode (13 idle, 14/15 walk in)
+%s
+};
+static const SceneExit %sexits[%d] = {
+    // target scene, spawn (-1: a scene that is not converted)
+%s
+};
+""" % (k, sc["name"], len(polys), poly_total, pre, len(vtx), "\n".join("    {%d, %d, %d}," % v for v in vtx),
+       pre, len(polys), "\n".join(pp), pre, len(starts), rows(starts), pre, max(1, len(flat)), rows(flat or [0]),
+       pre, max(1, len(cyl)), "\n".join("    {%d, %d, %d, %d, %d}," % c for c in cyl) or "    {0, 0, 0, 0, 0},",
+       pre, len(sc["spawns"]), "\n".join("    {%d, %d, %d, %d, %d}," % sp for sp in sc["spawns"]),
+       pre, max(1, len(sc["exits"])),
+       "\n".join("    {%d, %d}, // %s" % e for e in sc["exits"]) or "    {-1, 0},")
+    stats = {"grid": (gw, gh), "entries": len(flat)}
+    bg = sc.get("bg")
+    if bg:
+        color = scene_tools.lz77_compress(struct.pack("<%dH" % len(bg["color"]), *bg["color"]))
+        depth = scene_tools.lz77_compress(struct.pack("<%dH" % len(bg["depth"]), *bg["depth"]))
+        if scene_tools.lz77_decompress(depth) != struct.pack("<%dH" % len(bg["depth"]), *bg["depth"]):
+            raise SystemExit("LZ77 round trip failed")
+        text += """// Background (rear plane): RGB555 colour and Z-buffer depth, 256x192, LZ77.
+static const u32 %sbg_color[%d] = {
+%s
+};
+static const u32 %sbg_depth[%d] = {
+%s
+};
+""" % (pre, len(color) // 4, rows(words(color), 8, "0x%08X"), pre, len(depth) // 4, rows(words(depth), 8, "0x%08X"))
+        stats["bg_bytes"] = len(color) + len(depth)
+    light = sc["light"]
+    cam = ""
+    if bg:
+        cam = (", .bg_color = %sbg_color, .bg_depth = %sbg_depth,\n      .cam_eye = {%.2ff, %.2ff, %.2ff}, "
+               ".cam_at = {%.2ff, %.2ff, %.2ff}, .cam_fovy = %.2ff") % ((pre, pre) + tuple(bg["eye"]) + tuple(bg["at"]) +
+                                                                       (bg["fovy"],))
+    init = """    { .name = "%s", .prerendered = %d,
+      .col = { %scol_vtx, %scol_polys, %sgrid_start, %sgrid_polys, %d, %d, %d, %d, %d, %scylinders, %d },
+      .spawns = %sspawns, .spawn_count = %d, .exits = %sexits, .exit_count = %d,
+      .ambient = {%d, %d, %d}, .light1_dir = {%d, %d, %d}, .light1_color = {%d, %d, %d},
+      .light2_dir = {%d, %d, %d}, .light2_color = {%d, %d, %d}, .fog = {%d, %d, %d}%s },""" % (
+        sc["name"], 1 if bg else 0, pre, pre, pre, pre, minx, minz, GRID_SHIFT, gw, gh, pre, len(cyl),
+        pre, len(sc["spawns"]), pre, len(sc["exits"]),
+        *light["ambient"], *light["l1dir"], *light["l1col"], *light["l2dir"], *light["l2col"], *light["fog"], cam)
+    return text, init, stats
+
+
+def write_header(path, render_conv, render_index, scenes):
+    sections, inits, stats = [], [], []
+    for k, sc in enumerate(scenes):
+        text, init, st = scene_section(k, sc)
+        sections.append(text)
+        inits.append(init)
+        stats.append(st)
+    text = """// GENERATED by scripts/convert_scene.py from a local ZeldaRET extraction (%s).
+// Contains Nintendo game data: DO NOT COMMIT OR DISTRIBUTE.
+#ifndef SCENE_MODEL_H
+#define SCENE_MODEL_H
+
+#define SCENE_COUNT %d
+#define SCENE_RENDER_INDEX %d       // the 3D scene (the others are pre-rendered)
+// Pre-rendered scenes' projection (DS units); the rear-plane depth was
+// computed with exactly these values.
+#define SCENE_PRERENDER_NEAR %.4ff
+#define SCENE_PRERENDER_FAR %.4ff
+
+%s
+%s
+static const SceneDef scene_defs[SCENE_COUNT] = {
 %s
 };
 
 #endif
-""" % (scene, scene, len(conv.chunks), len(conv.batches), len(vlines), len(conv.texture_data), len(vlines) // 3,
-       spawn[0], spawn[1], spawn[2], spawn[3], DAY_LIGHT_SETTING,
-       *light["ambient"], *light["l1dir"], *light["l1col"], *light["l2dir"], *light["l2col"], *light["fog"],
-       "\n\n".join(ttext), ramp, "\n".join(ttable), "\n".join(vlines), "\n".join(blines), "\n".join(clines),
-       len(polys), poly_total, len(vtx), len(polys), minx, minz, GRID_SHIFT, gw, gh,
-       "\n".join(pv), "\n".join(pp), rows(starts), max(1, len(flat)), rows(flat or [0]),
-       len(conv.cylinders), max(1, len(conv.cylinders)),
-       "\n".join("    {%d, %d, %d, %d, %d}," % c for c in conv.cylinders) or "    {0, 0, 0, 0, 0},")
+""" % (", ".join(sc["name"] for sc in scenes), len(scenes), render_index, PRERENDER_NEAR, PRERENDER_FAR,
+       render_section(render_conv), "\n".join(sections), "\n".join(inits))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
-    return {"grid": (gw, gh), "grid_entries": len(flat)}
+    return stats
 
 
-def parse_spawn_and_light(scene_dir):
-    entry = sorted(scene_dir.glob("*_scene_*_PlayerEntryList.inc.c"))
-    entry = [e for e in entry if "AltHeaders" not in e.name][0]
-    m = re.search(r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*pos\s*\{\s*" + NUM +
-                  r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*rot", read_inc(entry))
-    spawn = tuple(num(g) for g in m.groups()[:3]) + (num(m.group(5)),)
-    env = [e for e in sorted(scene_dir.glob("*_scene_*_EnvLightSettingsList.inc.c")) if "AltHeaders" not in e.name][0]
-    groups = re.split(r"\}\s*,\s*//\s*\d+\s*\n", read_inc(env))
-    text = [g for g in groups if "ambientColor" in g][DAY_LIGHT_SETTING]
+def scene_file(scene_dir, suffix):
+    files = [f for f in sorted(scene_dir.glob("*_scene_*_" + suffix + ".inc.c")) if "AltHeaders" not in f.name]
+    if not files:
+        raise SystemExit("%s: no %s" % (scene_dir.name, suffix))
+    return files[0]
+
+
+def parse_spawns(scene_dir):
+    """Spawn list entries -> (x, y, z, yaw, start mode) of their player entries."""
+    entries = []
+    for m in re.finditer(r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*pos\s*\{\s*" + NUM +
+                         r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*rot\s*" + NUM + r",\s*//\s*params",
+                         read_inc(scene_file(scene_dir, "PlayerEntryList"))):
+        g = [num(v) for v in m.groups()]
+        # Player params: start mode in bits 8-11 (PLAYER_START_MODE_*).
+        entries.append((g[0], g[1], g[2], g[4], (g[6] >> 8) & 0xF))
+    spawns = []
+    for m in re.finditer(r"(\d+),\s*//\s*playerEntryIndex", read_inc(scene_file(scene_dir, "SpawnList"))):
+        spawns.append(entries[int(m.group(1))])
+    if not spawns:
+        spawns = entries[:1]
+    return spawns
+
+
+def parse_light(scene_dir):
+    groups = re.split(r"\}\s*,\s*//\s*\d+\s*\n", read_inc(scene_file(scene_dir, "EnvLightSettingsList")))
+    settings = [g for g in groups if "ambientColor" in g]
+    text = settings[min(DAY_LIGHT_SETTING, len(settings) - 1)]
 
     def triple(label):
         mm = re.search(r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*//\s*" + label, text)
         return tuple(num(g) for g in mm.groups())
-    light = {"ambient": triple("ambientColor"), "l1dir": triple("light1Dir"), "l1col": triple("light1Color"),
-             "l2dir": triple("light2Dir"), "l2col": triple("light2Color"), "fog": triple("fogColor")}
-    return spawn, light
+    return {"ambient": triple("ambientColor"), "l1dir": triple("light1Dir"), "l1col": triple("light1Color"),
+            "l2dir": triple("light2Dir"), "l2col": triple("light2Color"), "fog": triple("fogColor")}
+
+
+def parse_exits(scene_dir, scene_list):
+    """Exit list -> [(scene index in scene_list or -1, spawn)]."""
+    out = []
+    for name in re.findall(r"(ENTR_\w+)", read_inc(scene_file(scene_dir, "ExitList"))):
+        m = re.fullmatch(r"ENTR_(.+?)_(\d+)(?:_\d+)?", name)
+        folder = ENTRANCE_SCENES.get(m.group(1)) if m else None
+        target = scene_list.index(folder) if folder in scene_list else -1
+        out.append((target, int(m.group(2)) if m and target >= 0 else 0, name))
+    return out
+
+
+def is_prerendered(scene_dir):
+    return any(scene_dir.glob("*_room_*_RoomShapeImageSingle.inc.c"))
+
+
+def fixed_camera(scene_dir):
+    """The scene's CAM_SET_PREREND_FIXED camera (Camera_Fixed3): eye, at, fovy."""
+    cams = read_inc(scene_file(scene_dir, "BgCamList"))
+    data = read_inc(sorted(scene_dir.glob("*_BgCamFuncData.inc.c"))[0])
+    triples = [tuple(num(v) for v in m.groups()) for m in re.finditer(
+        NUM + r",\s*//\s*x\s*" + NUM + r",\s*//\s*y\s*" + NUM + r",\s*//\s*z", data)]
+    for m in re.finditer(r"(CAM_SET_\w+),\s*//\s*setting\s*" + NUM + r",\s*//\s*count\s*&\w+\[(\d+)\]", cams):
+        if m.group(1) == "CAM_SET_PREREND_FIXED":
+            k = int(m.group(3))
+            pos, rot, extra = triples[k], triples[k + 1], triples[k + 2]
+            fov = extra[0]
+            if fov == -1:
+                fov = 6000
+            if fov <= 360:
+                fov *= 100
+            # at = eye + VecGeo(r 150, yaw rot.y, pitch -rot.x)
+            pitch = -rot[0] * math.pi / 32768
+            yaw = rot[1] * math.pi / 32768
+            at = (pos[0] + 150 * math.cos(pitch) * math.sin(yaw), pos[1] + 150 * math.sin(pitch),
+                  pos[2] + 150 * math.cos(pitch) * math.cos(yaw))
+            return pos, at, fov / 100.0
+    raise SystemExit("%s: no fixed pre-rendered camera" % scene_dir.name)
+
+
+def convert_prerendered(root, scene_dir, rooms):
+    """Background colour (RGB555 + opaque bit) and rear-plane depth, 256x192."""
+    if len(rooms) != 1:
+        raise SystemExit("%s: pre-rendered scenes with several rooms are not supported" % scene_dir.name)
+    room = rooms[0]
+    shape = read_inc(sorted(scene_dir.glob(room + "_*_RoomShapeImageSingle.inc.c"))[0])
+    entry = read_inc(sorted(scene_dir.glob(room + "_*_RoomShapeImageSingle_*_RoomShapeDListsEntry.inc.c"))[0])
+    opa = re.search(r"(\w+),\s*//\s*opa", entry).group(1)
+    width = num(re.search(NUM + r",\s*//\s*width", shape).group(1))
+    height = num(re.search(NUM + r",\s*//\s*height", shape).group(1))
+    jpg = sorted(scene_dir.glob(room + "_*_JFIF.jpg"))[0]
+    w, h, px = scene_tools.decode_jpeg(jpg.read_bytes())
+    if (w, h) != (width, height):
+        raise SystemExit("%s: background is %dx%d, room shape says %dx%d" % (scene_dir.name, w, h, width, height))
+    # Scale to 256x192 (bilinear; both are 4:3).
+    color = []
+    for y in range(192):
+        sy = min(h - 1.001, max(0.0, (y + 0.5) * h / 192 - 0.5))
+        y0 = int(sy)
+        fy = sy - y0
+        for x in range(256):
+            sx = min(w - 1.001, max(0.0, (x + 0.5) * w / 256 - 0.5))
+            x0 = int(sx)
+            fx = sx - x0
+            c = [0.0, 0.0, 0.0]
+            for (xx, yy, wt) in ((x0, y0, (1 - fx) * (1 - fy)), (x0 + 1, y0, fx * (1 - fy)),
+                                 (x0, y0 + 1, (1 - fx) * fy), (x0 + 1, y0 + 1, fx * fy)):
+                p = px[yy * w + xx]
+                for i in range(3):
+                    c[i] += p[i] * wt
+            r, g, b = (min(31, int(v / 255.0 * 31 + 0.5)) for v in c)
+            color.append(0x8000 | (b << 10) | (g << 5) | r)
+    # Depth: the opaque display list is depth-only geometry in world space.
+    stamp = SceneConverter(root, scene_dir)
+    tris = []
+    for batch in stamp.convert_dl(opa, False):
+        vs = [v["pos"] for v in batch["verts"]]
+        tris.extend(vs[i:i + 3] for i in range(0, len(vs) - 2, 3))
+    eye, at, fovy = fixed_camera(scene_dir)
+    depth = scene_tools.render_depth(tris, eye, at, fovy, OOT_TO_DS, PRERENDER_NEAR, PRERENDER_FAR,
+                                     PRERENDER_BIAS * OOT_TO_DS)
+    return {"color": color, "depth": depth, "eye": eye, "at": at, "fovy": fovy, "tris": len(tris),
+            "covered": sum(1 for d in depth if d < 0x7FFF)}
+
+
+def alignment_score(color, depth, shift=0):
+    """How strongly the background's edges coincide with the depth map's
+    silhouette edges (shifted by `shift` pixels); used to check the camera."""
+    def lum(i):
+        c = color[i]
+        return (c & 31) + ((c >> 5) & 31) * 2 + ((c >> 10) & 31)
+    edge_sum, n = 0.0, 0
+    for y in range(8, 183):
+        for x in range(8, 247):
+            i = y * 256 + x
+            if abs(depth[i] - depth[i + 1]) > 200 or abs(depth[i] - depth[i + 256]) > 200:
+                j = i + shift
+                edge_sum += abs(lum(j) - lum(j + 1)) + abs(lum(j) - lum(j + 256))
+                n += 1
+    return edge_sum / max(1, n)
 
 
 def write_preview(path, conv, spawn, size=320):
@@ -691,44 +895,67 @@ def write_preview(path, conv, spawn, size=320):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--extracted", default="extracted/ntsc-1.2")
-    ap.add_argument("--scene", default="overworld/spot04")
+    ap.add_argument("--scenes", default=",".join(DEFAULT_SCENES),
+                    help="comma-separated scene folders; the first is where Link starts")
     ap.add_argument("--out", default="dsi-player-movement/source/scene_model.h")
-    ap.add_argument("--preview", help="also write a top-down PNG of the converted meshes")
+    ap.add_argument("--preview", help="also write a top-down PNG of the 3D scene's meshes")
     args = ap.parse_args()
 
     root = Path(args.extracted)
-    scene_dir = root / "assets" / "scenes" / args.scene
-    scene = scene_dir.name
-    room_list = sorted(scene_dir.glob(scene + "_scene_*_RoomList.inc.c"))
-    room_list = [r for r in room_list if "AltHeaders" not in r.name][0]
-    rooms = re.findall(r"ROM_FILE\((\w+)\)", read_inc(room_list))
-    conv = SceneConverter(root, scene_dir)
-    for i, room in enumerate(rooms):
-        conv.convert_room(room, i)
-    col = parse_collision(scene_dir)
-    spawn, light = parse_spawn_and_light(scene_dir)
-    info = write_header(Path(args.out), conv, scene, col, spawn, light)
-    for w in sorted(conv.warnings):
-        print("warning:", w, file=sys.stderr)
-    kinds = {}
-    for b in conv.batches:
-        kinds[b["kind"]] = kinds.get(b["kind"], 0) + len(b["verts"]) // 3
-    print("%s: %d rooms, %d chunks split into %d clusters, %d batches, %d triangles "
-          "(opaque %d, cutout %d, translucent %d, decal %d)" % (
-        scene, len(rooms), conv.source_chunks, len(conv.chunks), len(conv.batches), sum(kinds.values()),
-        kinds.get(0, 0), kinds.get(1, 0), kinds.get(2, 0), kinds.get(3, 0)))
-    for r in range(len(rooms)):
-        print("  room %d: %d triangles" % (r, sum(len(b["verts"]) // 3 for c in conv.chunks if c["room"] == r
-                                                for b in conv.batches[c["first"]:c["first"] + c["count"]])))
-    print("textures: %d (%d bytes of VRAM)" % (len(conv.texture_data), sum(t["w"] * t["h"] * (1 if t["fmt"] == 1 else 2) for t in conv.texture_data)))
-    print("collision: %d polygons of %d, grid %dx%d, %d cell entries" % (
-        len(col[1]), col[2], info["grid"][0], info["grid"][1], info["grid_entries"]))
-    print("spawn: (%d, %d, %d) yaw 0x%04X" % (spawn[0], spawn[1], spawn[2], spawn[3] & 0xFFFF))
-    print("props: %d baked in, %d collision cylinders; scrolling batches: %d" % (
-        conv.prop_count, len(conv.cylinders), sum(1 for b in conv.batches if b["scroll"])))
+    folders = args.scenes.split(",")
+    scenes, render_conv, render_index = [], None, -1
+    for k, folder in enumerate(folders):
+        scene_dir = root / "assets" / "scenes" / folder
+        name = scene_dir.name
+        room_list = [r for r in sorted(scene_dir.glob(name + "_scene_*_RoomList.inc.c")) if "AltHeaders" not in r.name][0]
+        rooms = re.findall(r"ROM_FILE\((\w+)\)", read_inc(room_list))
+        conv = SceneConverter(root, scene_dir)
+        sc = {"name": name, "col": parse_collision(scene_dir), "spawns": parse_spawns(scene_dir),
+              "light": parse_light(scene_dir), "exits": parse_exits(scene_dir, folders), "cylinders": []}
+        if is_prerendered(scene_dir):
+            sc["bg"] = convert_prerendered(root, scene_dir, rooms)
+            print("%s: pre-rendered, fixed camera fov %.2f, %d depth triangles cover %d%% of the screen, "
+                  "edge alignment %.1f (shifted 3 px: %.1f)" % (
+                      name, sc["bg"]["fovy"], sc["bg"]["tris"], sc["bg"]["covered"] * 100 // (256 * 192),
+                      alignment_score(sc["bg"]["color"], sc["bg"]["depth"]),
+                      alignment_score(sc["bg"]["color"], sc["bg"]["depth"], 3)))
+        else:
+            if render_conv is not None:
+                raise SystemExit("only one 3D (cullable-mesh) scene per header is supported")
+            for i, room in enumerate(rooms):
+                conv.convert_room(room, i)
+            render_conv, render_index = conv, k
+            sc["cylinders"] = conv.cylinders
+            for w in sorted(conv.warnings):
+                print("warning:", w, file=sys.stderr)
+            kinds = {}
+            for b in conv.batches:
+                kinds[b["kind"]] = kinds.get(b["kind"], 0) + len(b["verts"]) // 3
+            print("%s: %d rooms, %d chunks split into %d clusters, %d batches, %d triangles "
+                  "(opaque %d, cutout %d, translucent %d, decal %d)" % (
+                      name, len(rooms), conv.source_chunks, len(conv.chunks), len(conv.batches),
+                      sum(kinds.values()), kinds.get(0, 0), kinds.get(1, 0), kinds.get(2, 0), kinds.get(3, 0)))
+            print("  textures: %d (%d bytes of VRAM); props: %d baked in, %d collision cylinders; "
+                  "scrolling batches: %d" % (
+                      len(conv.texture_data), sum(t["w"] * t["h"] * (1 if t["fmt"] == 1 else 2)
+                                                  for t in conv.texture_data),
+                      conv.prop_count, len(conv.cylinders), sum(1 for b in conv.batches if b["scroll"])))
+        exits = sc["exits"]
+        used = sorted({poly["exit"] for poly in sc["col"][1] if poly["exit"]})
+        print("  collision: %d polygons of %d; spawns: %d; exits used: %s" % (
+            len(sc["col"][1]), sc["col"][2], len(sc["spawns"]),
+            ", ".join("%d -> %s" % (e, "%s spawn %d" % (folders[exits[e - 1][0]].split("/")[-1], exits[e - 1][1])
+                                    if e <= len(exits) and exits[e - 1][0] >= 0 else "(not converted)")
+                      for e in used) or "none"))
+        scenes.append(sc)
+    if render_conv is None:
+        raise SystemExit("no 3D scene in the set")
+    stats = write_header(Path(args.out), render_conv, render_index, scenes)
+    print("backgrounds: %d KiB compressed" % (sum(st.get("bg_bytes", 0) for st in stats) // 1024))
     print("wrote", args.out)
     if args.preview:
-        write_preview(args.preview, conv, spawn)
+        sp = scenes[render_index]["spawns"][0]
+        write_preview(args.preview, render_conv, sp)
         print("wrote", args.preview)
 
 

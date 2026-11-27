@@ -16,6 +16,9 @@
 
 static int texture_names[SCENE_TEXTURE_COUNT];
 static u32 *batch_lists[SCENE_BATCH_COUNT];  // packed geometry commands per batch
+static int current = SCENE_RENDER_INDEX;
+static const SceneDef *cur = &scene_defs[SCENE_RENDER_INDEX];
+#define COL (cur->col)
 
 static inline u32 pack_normal(int x, int y, int z);
 
@@ -45,8 +48,10 @@ static int build_batch_lists(void)
 }
 
 int scene_available(void) { return 1; }
-const char *scene_name(void) { return SCENE_NAME; }
-int scene_triangle_count(void) { return SCENE_TRI_COUNT; }
+const char *scene_name(void) { return cur->name; }
+int scene_triangle_count(void) { return cur->prerendered ? 0 : SCENE_TRI_COUNT; }
+int scene_current(void) { return current; }
+int scene_is_prerendered(void) { return cur->prerendered; }
 
 int scene_init(void)
 {
@@ -65,26 +70,91 @@ int scene_init(void)
         }
     }
     glBindTexture(0, 0);
-    return build_batch_lists();
+    return build_batch_lists() && scene_load(0);
 }
 
-void scene_spawn(float *x, float *y, float *z, s16 *yaw)
+// Pre-rendered background: decompress colour and depth (LZ77, BIOS) into a
+// RAM buffer and copy them to VRAM C and D, then map those as texture slots 2
+// and 3, where the 3D engine reads its rear-plane bitmap (256x256, the first
+// 192 rows used). Clearing to it gives every pixel the background's colour
+// and depth, so Link is hidden wherever the room is in front of him.
+#define BG_BYTES (256 * 192 * 2)
+
+static int load_background(const SceneDef *d)
 {
-    *x = SCENE_SPAWN_X;
-    *y = SCENE_SPAWN_Y;
-    *z = SCENE_SPAWN_Z;
-    *yaw = SCENE_SPAWN_YAW;
+    u16 *buf = malloc(BG_BYTES);
+    if (!buf) return 0;
+    vramSetBankC(VRAM_C_LCD);
+    vramSetBankD(VRAM_D_LCD);
+    swiDecompressLZSSWram(d->bg_color, buf);
+    DC_FlushRange(buf, BG_BYTES);
+    dmaCopy(buf, VRAM_C, BG_BYTES);
+    swiDecompressLZSSWram(d->bg_depth, buf);
+    DC_FlushRange(buf, BG_BYTES);
+    dmaCopy(buf, VRAM_D, BG_BYTES);
+    free(buf);
+    vramSetBankC(VRAM_C_TEXTURE_SLOT2);
+    vramSetBankD(VRAM_D_TEXTURE_SLOT3);
+    return 1;
+}
+
+int scene_load(int index)
+{
+    if (index < 0 || index >= SCENE_COUNT) return 0;
+    const SceneDef *d = &scene_defs[index];
+    if (d->prerendered) {
+        if (!load_background(d)) return 0;
+        GFX_CLRIMAGE_OFFSET = 0;
+        glEnable(GL_CLEAR_BMP);
+    } else {
+        glDisable(GL_CLEAR_BMP);
+    }
+    cur = d;
+    current = index;
+    return 1;
+}
+
+void scene_spawn(int index, float *x, float *y, float *z, s16 *yaw, int *start_mode)
+{
+    if (index < 0 || index >= cur->spawn_count) index = 0;
+    const SceneSpawn *sp = &cur->spawns[index];
+    *x = sp->x;
+    *y = sp->y;
+    *z = sp->z;
+    *yaw = sp->yaw;
+    if (start_mode) *start_mode = sp->start_mode;
+}
+
+void scene_fixed_camera(float eye[3], float at[3])
+{
+    for (int i = 0; i < 3; i++) {
+        eye[i] = cur->cam_eye[i];
+        at[i] = cur->cam_at[i];
+    }
+}
+
+void scene_projection(float *fovy, float *near, float *far)
+{
+    if (cur->prerendered) {
+        *fovy = cur->cam_fovy;
+        *near = SCENE_PRERENDER_NEAR;
+        *far = SCENE_PRERENDER_FAR;
+    } else {
+        *fovy = 60.0f;      // the far plane is about 5800 world units, as OOT's outdoor scenes
+        *near = 0.1f;
+        *far = 145.0f;
+    }
 }
 
 static inline rgb to_rgb15(const u8 c[3]) { return RGB15(c[0] >> 3, c[1] >> 3, c[2] >> 3); }
 
-rgb scene_sky_color(void) { return to_rgb15(scene_fog_color); }
+rgb scene_sky_color(void) { return to_rgb15(cur->fog); }
 
 void scene_ambient(u8 *r, u8 *g, u8 *b)
 {
-    *r = scene_ambient_color[0];
-    *g = scene_ambient_color[1];
-    *b = scene_ambient_color[2];
+    *r = cur->ambient[0];
+    *g = cur->ambient[1];
+    *b = cur->ambient[2];
 }
 
 // OOT light directions point towards the light; DS light vectors point the
@@ -93,10 +163,10 @@ static inline v10 light_component(s8 d) { return (v10)(-d * 4); }
 
 void scene_apply_lights(void)
 {
-    glLight(0, to_rgb15(scene_light1_color), light_component(scene_light1_dir[0]),
-            light_component(scene_light1_dir[1]), light_component(scene_light1_dir[2]));
-    glLight(1, to_rgb15(scene_light2_color), light_component(scene_light2_dir[0]),
-            light_component(scene_light2_dir[1]), light_component(scene_light2_dir[2]));
+    glLight(0, to_rgb15(cur->light1_color), light_component(cur->light1_dir[0]),
+            light_component(cur->light1_dir[1]), light_component(cur->light1_dir[2]));
+    glLight(1, to_rgb15(cur->light2_color), light_component(cur->light2_dir[0]),
+            light_component(cur->light2_dir[1]), light_component(cur->light2_dir[2]));
 }
 
 static inline u32 pack_normal(int x, int y, int z)
@@ -115,6 +185,10 @@ void scene_setup_fog(void)
     // (W is 20.12, the fog compares depth >> 9). Each of the 32 table entries
     // covers 0x400 >> FOG_SHIFT of those: with shift 5 that is 32, i.e. 4 DS
     // units (~164 world units), so the table spans ~5200 world units.
+    if (cur->prerendered) {
+        glDisable(GL_FOG);
+        return;
+    }
     const rgb fog = scene_sky_color();
     glEnable(GL_FOG);
     glFogShift(5);
@@ -154,9 +228,9 @@ static void draw_batch(const SceneBatch *b)
     if (b->lit) {
         fmt |= POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1;
         glMaterialf(GL_DIFFUSE, RGB15(b->r >> 3, b->g >> 3, b->b >> 3));
-        glMaterialf(GL_AMBIENT, RGB15((b->r * scene_ambient_color[0]) >> 11,
-                                      (b->g * scene_ambient_color[1]) >> 11,
-                                      (b->b * scene_ambient_color[2]) >> 11));
+        glMaterialf(GL_AMBIENT, RGB15((b->r * cur->ambient[0]) >> 11,
+                                      (b->g * cur->ambient[1]) >> 11,
+                                      (b->b * cur->ambient[2]) >> 11));
     }
     glPolyFmt(fmt);
 
@@ -221,6 +295,7 @@ static int sphere_visible(const Frustum *f, float cx, float cy, float cz, float 
 
 int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float world_to_ds)
 {
+    if (cur->prerendered) return 0;   // the background is the rear plane
     static u8 visible[SCENE_CHUNK_COUNT];
     Frustum frustum;
     make_frustum(&frustum, ex, ey, ez, fx, fy, fz);
@@ -264,11 +339,11 @@ int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float
 
 static int cell_index(int x, int z)
 {
-    const int gx = (x - SCENE_GRID_MIN_X) >> SCENE_GRID_SHIFT;
-    const int gz = (z - SCENE_GRID_MIN_Z) >> SCENE_GRID_SHIFT;
-    if (gx < 0 || gz < 0 || gx >= SCENE_GRID_W || gz >= SCENE_GRID_H)
+    const int gx = (x - COL.min_x) >> COL.shift;
+    const int gz = (z - COL.min_z) >> COL.shift;
+    if (gx < 0 || gz < 0 || gx >= COL.w || gz >= COL.h)
         return -1;
-    return gz * SCENE_GRID_W + gx;
+    return gz * COL.w + gx;
 }
 
 static inline s64 edge(int ax, int az, int bx, int bz, int px, int pz)
@@ -278,7 +353,7 @@ static inline s64 edge(int ax, int az, int bx, int bz, int px, int pz)
 
 static int inside_xz(const SceneColPoly *p, int x, int z)
 {
-    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+    const s16 *a = COL.vtx[p->v[0]], *b = COL.vtx[p->v[1]], *c = COL.vtx[p->v[2]];
     const s64 e0 = edge(a[0], a[2], b[0], b[2], x, z);
     const s64 e1 = edge(b[0], b[2], c[0], c[2], x, z);
     const s64 e2 = edge(c[0], c[2], a[0], a[2], x, z);
@@ -292,8 +367,8 @@ int scene_floor_height(float fx, float fz, float y_top, float *floor_y)
     if (cell < 0) return 0;
     int found = 0;
     float best = -1.0e9f;
-    for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
-        const SceneColPoly *p = &scene_col_polys[scene_grid_polys[k]];
+    for (int k = COL.grid_start[cell]; k < COL.grid_start[cell + 1]; k++) {
+        const SceneColPoly *p = &COL.polys[COL.grid_polys[k]];
         if (p->ny <= FLOOR_NY || !inside_xz(p, x, z))
             continue;
         // n . p + dist = 0  =>  y = -(nx x + nz z + dist) / ny
@@ -311,7 +386,7 @@ int scene_floor_height(float fx, float fz, float y_top, float *floor_y)
 // the plane perpendicular to the normal's largest horizontal axis.
 static int inside_wall(const SceneColPoly *p, float x, float y, float z)
 {
-    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+    const s16 *a = COL.vtx[p->v[0]], *b = COL.vtx[p->v[1]], *c = COL.vtx[p->v[2]];
     const int use_z = abs(p->nx) > abs(p->nz); // drop x, test in (z, y)
     const float pu = use_z ? z : x;
     const float au = use_z ? a[2] : a[0], bu = use_z ? b[2] : b[0], cu = use_z ? c[2] : c[0];
@@ -331,15 +406,15 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
         for (int dx = -1; dx <= 1; dx += 2) {
             const int cell = cell_index((int)(*px + dx * radius), (int)(*pz + dz * radius));
             if (cell < 0) continue;
-            for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
-                const u16 idx = scene_grid_polys[k];
+            for (int k = COL.grid_start[cell]; k < COL.grid_start[cell + 1]; k++) {
+                const u16 idx = COL.grid_polys[k];
                 int dup = 0;
                 for (int s = 0; s < nseen; s++)
                     if (seen[s] == idx) { dup = 1; break; }
                 if (dup || nseen >= 256) continue;
                 seen[nseen++] = idx;
 
-                const SceneColPoly *p = &scene_col_polys[idx];
+                const SceneColPoly *p = &COL.polys[idx];
                 if (p->ny > FLOOR_NY || p->ny < CEILING_NY)
                     continue; // not a wall
                 const float nx = p->nx / (float)NORMAL_ONE, ny = p->ny / (float)NORMAL_ONE;
@@ -352,8 +427,8 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
                 const float hl = sqrtf(nx * nx + nz * nz);
                 if (hl < 0.01f) continue;
                 if (touched && (!touched->hit || d < touched->dist)) {
-                    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]];
-                    const s16 *c = scene_col_vtx[p->v[2]];
+                    const s16 *a = COL.vtx[p->v[0]], *b = COL.vtx[p->v[1]];
+                    const s16 *c = COL.vtx[p->v[2]];
                     touched->hit = 1;
                     touched->nx = nx / hl;
                     touched->nz = nz / hl;
@@ -375,8 +450,8 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
     }
     // Props' collision cylinders (bushes, rocks, signs...): push out sideways
     // when the heights overlap (y is checked WALL_HEIGHT above the feet).
-    for (int i = 0; i < SCENE_CYLINDER_COUNT; i++) {
-        const s16 *c = scene_cylinders[i];
+    for (int i = 0; i < COL.cylinder_count; i++) {
+        const s16 *c = COL.cylinders[i];
         if (y < c[1] - 10 || y - 22 > c[1] + c[4]) continue;
         const float dx = *px - c[0], dz = *pz - c[2];
         const float dist = sqrtf(dx * dx + dz * dz), min = c[3] + radius;
@@ -384,6 +459,52 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
         *px = c[0] + dx / dist * min;
         *pz = c[2] + dz / dist * min;
     }
+}
+
+int scene_exit_at(float x, float y, float z, float radius, float wall_y, int *scene, int *spawn)
+{
+    int exit = 0;
+    // The floor polygon under the feet (within a few units).
+    const int cell = cell_index((int)x, (int)z);
+    if (cell >= 0) {
+        float best = -1.0e9f;
+        int best_exit = 0;
+        for (int k = COL.grid_start[cell]; k < COL.grid_start[cell + 1]; k++) {
+            const SceneColPoly *p = &COL.polys[COL.grid_polys[k]];
+            if (p->ny <= FLOOR_NY || !inside_xz(p, (int)x, (int)z)) continue;
+            const float fy = -((float)p->nx * x + (float)p->nz * z + (float)p->dist * NORMAL_ONE) / p->ny;
+            if (fy <= y + 5.0f && fy > best) {
+                best = fy;
+                best_exit = p->exit;
+            }
+        }
+        if (best > y - 5.0f) exit = best_exit;
+    }
+    // Walls touching the cylinder at wall height.
+    if (!exit) {
+        const float wy = y + wall_y;
+        for (int dz = -1; dz <= 1 && !exit; dz += 2) {
+            for (int dx = -1; dx <= 1 && !exit; dx += 2) {
+                const int c = cell_index((int)(x + dx * radius), (int)(z + dz * radius));
+                if (c < 0) continue;
+                for (int k = COL.grid_start[c]; k < COL.grid_start[c + 1]; k++) {
+                    const SceneColPoly *p = &COL.polys[COL.grid_polys[k]];
+                    if (!p->exit || p->ny > FLOOR_NY || p->ny < CEILING_NY) continue;
+                    const float nx = p->nx / (float)NORMAL_ONE, ny = p->ny / (float)NORMAL_ONE;
+                    const float nz = p->nz / (float)NORMAL_ONE;
+                    const float d = nx * x + ny * wy + nz * z + p->dist;
+                    if (d < -1.0f || d > radius + 1.0f) continue;
+                    if (!inside_wall(p, x - nx * d, wy - ny * d, z - nz * d)) continue;
+                    exit = p->exit;
+                    break;
+                }
+            }
+        }
+    }
+    if (!exit || exit > cur->exit_count) return 0;
+    *scene = cur->exits[exit - 1].scene;
+    *spawn = cur->exits[exit - 1].spawn;
+    return 1;
 }
 
 int scene_camera_clip(const float at[3], float eye[3])
@@ -397,11 +518,11 @@ int scene_camera_clip(const float at[3], float eye[3])
         for (int cx = x0; cx <= x1 + 255; cx += 256) {
             const int cell = cell_index(cx > x1 ? x1 : cx, cz > z1 ? z1 : cz);
             if (cell < 0) continue;
-            for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
-                const SceneColPoly *p = &scene_col_polys[scene_grid_polys[k]];
+            for (int k = COL.grid_start[cell]; k < COL.grid_start[cell + 1]; k++) {
+                const SceneColPoly *p = &COL.polys[COL.grid_polys[k]];
                 if (p->ignore_camera) continue;
                 // Moller-Trumbore segment / triangle test.
-                const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+                const s16 *a = COL.vtx[p->v[0]], *b = COL.vtx[p->v[1]], *c = COL.vtx[p->v[2]];
                 const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
                 const float e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
                 const float pv[3] = { d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0] };
@@ -434,7 +555,26 @@ int scene_available(void) { return 0; }
 const char *scene_name(void) { return ""; }
 int scene_triangle_count(void) { return 0; }
 int scene_init(void) { return 1; }
-void scene_spawn(float *x, float *y, float *z, s16 *yaw) { *x = *y = *z = 0.0f; *yaw = 0; }
+int scene_load(int index) { (void)index; return 0; }
+int scene_current(void) { return 0; }
+int scene_is_prerendered(void) { return 0; }
+void scene_spawn(int index, float *x, float *y, float *z, s16 *yaw, int *start_mode)
+{
+    (void)index;
+    *x = *y = *z = 0.0f;
+    *yaw = 0;
+    if (start_mode) *start_mode = 13;
+}
+void scene_fixed_camera(float eye[3], float at[3])
+{
+    for (int i = 0; i < 3; i++) eye[i] = at[i] = 0.0f;
+}
+void scene_projection(float *fovy, float *near, float *far) { *fovy = 60.0f; *near = 0.1f; *far = 145.0f; }
+int scene_exit_at(float x, float y, float z, float radius, float wall_y, int *scene, int *spawn)
+{
+    (void)x; (void)y; (void)z; (void)radius; (void)wall_y; (void)scene; (void)spawn;
+    return 0;
+}
 void scene_apply_lights(void) {}
 void scene_setup_fog(void) {}
 void scene_set_frame(u32 game_frames) { (void)game_frames; }

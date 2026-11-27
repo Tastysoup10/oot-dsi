@@ -126,6 +126,51 @@ static void draw_link(const Player *p)
     glPopMatrix(1);
 }
 
+// ---- Scenes -------------------------------------------------------------------
+
+static void set_projection(void)
+{
+    float fovy, near, far;
+    scene_projection(&fovy, &near, &far);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(fovy, 256.0f / 192.0f, near, far);
+    glMatrixMode(GL_MODELVIEW);
+}
+
+// PLAYER_START_MODE_MOVE_FORWARD(_SLOW): Link takes a few steps in after
+// arriving through a door (here 20 game frames at walking speed).
+#define ARRIVAL_WALK_STEPS 60
+// Scene transitions fade the top screen out and in (TRANS_TYPE_FADE_BLACK_FAST).
+#define FADE_FRAMES 12
+
+static int arrival_walk;    // 60 Hz steps of walking in left
+
+// Put Link at spawn `spawn` of the current scene and reset the camera, lights,
+// fog and projection for it.
+static void place_player(Player *player, OotCamera *cam, int spawn)
+{
+    float sx = 0.0f, sy = 0.0f, sz = 100.0f;
+    s16 syaw = (s16)0x8000;                  // facing away from the camera
+    int mode = 13;
+    if (scene_available()) {
+        scene_spawn(spawn, &sx, &sy, &sz, &syaw, &mode);
+        float floor_y;
+        if (scene_floor_height(sx, sz, sy + 18.0f, &floor_y))
+            sy = floor_y;
+        u8 ar, ag, ab;
+        scene_ambient(&ar, &ag, &ab);
+        link_model_set_ambient(ar, ag, ab);
+        const rgb sky = scene_sky_color();
+        glClearColor(sky & 31, (sky >> 5) & 31, (sky >> 10) & 31, 31);
+        scene_setup_fog();
+    }
+    set_projection();
+    player_init(player, sx, sy, sz, syaw);
+    oot_camera_init(cam, player->x, player->y, player->z, player->shape_yaw);
+    arrival_walk = (mode == 14 || mode == 15 || (mode >= 8 && mode <= 12)) ? ARRIVAL_WALK_STEPS : 0;
+}
+
 #ifdef AUTOPLAY_TEST
 // Scripted input for emulator screenshots.
 //   make DEFINES=-DAUTOPLAY_TEST     stand 1 s, run up 3 s, run right 1.5 s, stand
@@ -150,7 +195,11 @@ static void autoplay(int frame, u16 *held, u16 *down)
 
 int main(void)
 {
-    consoleDemoInit();
+    // Bottom-screen text lives in VRAM H, so banks C and D are free for the
+    // pre-rendered rooms' rear-plane background (colour and depth).
+    videoSetModeSub(MODE_0_2D);
+    vramSetBankH(VRAM_H_SUB_BG);
+    consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
     videoSetMode(MODE_0_3D);
     glInit();
     glEnable(GL_ANTIALIAS);
@@ -166,35 +215,20 @@ int main(void)
     glClearDepth(0x7FFF);
     glViewport(0, 0, 255, 191);
 
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    // Far plane: about 5800 world units, the zFar of OOT's outdoor scenes.
-    gluPerspective(60.0f, 256.0f / 192.0f, 0.1f, 145.0f);
-    glMatrixMode(GL_MODELVIEW);
-
     const int use_link = link_model_available();
     const int use_scene = scene_available();
     Player player;
-    float sx = 0.0f, sy = 0.0f, sz = 100.0f;
-    s16 syaw = (s16)0x8000;                  // facing away from the camera
-    if (use_scene) {
-        scene_spawn(&sx, &sy, &sz, &syaw);
-        float floor_y;
-        if (scene_floor_height(sx, sz, sy + 18.0f, &floor_y))
-            sy = floor_y;
-        u8 ar, ag, ab;
-        scene_ambient(&ar, &ag, &ab);
-        link_model_set_ambient(ar, ag, ab);
-        const rgb sky = scene_sky_color();
-        glClearColor(sky & 31, (sky >> 5) & 31, (sky >> 10) & 31, 31);
-        scene_setup_fog();
-    }
-#if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 2
-    if (use_scene) { sx = -29.0f; sy = -80.0f; sz = 964.0f; syaw = 0; }  // facing Link's house ladder
-#endif
-    player_init(&player, sx, sy, sz, syaw);
     OotCamera cam;
-    oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    place_player(&player, &cam, 0);
+#if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 2
+    if (use_scene) {   // facing Link's house ladder
+        player_init(&player, -29.0f, -80.0f, 964.0f, 0);
+        oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    }
+#endif
+    int fade = 0;                 // > 0: fading out to a new scene, < 0: fading in
+    int next_scene = 0, next_spawn = 0;
+    int exit_armed = 0;           // exits work once Link has stood off them
     if (music_available())
         music_start();          // Kokiri Forest's theme, from the converted sequence
     int sim_step = 0;        // 60 Hz simulation steps; the camera runs on every third (20 Hz)
@@ -239,8 +273,23 @@ int main(void)
         if (steps < 1) steps = 1;
         if (steps > 4) steps = 4;
         if (down & KEY_L) camera_recenter = 1;
+        // Input is relative to the camera: the following camera, or a
+        // pre-rendered room's fixed one.
+        s16 input_yaw = oot_camera_input_yaw(&cam);
+        if (scene_is_prerendered()) {
+            float e[3], a[3];
+            scene_fixed_camera(e, a);
+            input_yaw = (s16)(atan2f(a[0] - e[0], a[2] - e[2]) * (32768.0f / 3.14159265f));
+        }
+        if (fade > 0 || arrival_walk > 0) {
+            // Through a doorway: Link keeps going forward while the screen
+            // fades, and walks a few steps in when he arrives.
+            held = KEY_UP | (fade > 0 ? 0 : KEY_Y);
+            down = 0;
+            input_yaw = player.shape_yaw;
+        }
         for (int i = 0; i < steps; i++) {
-            player_update(&player, oot_camera_input_yaw(&cam), held, i == 0 ? down : 0,
+            player_update(&player, input_yaw, held, i == 0 ? down : 0,
                           use_scene, HALF_TERRAIN_OOT - 20.0f);
             // OOT's camera runs once per 20 Hz game frame. While Z-targeting
             // it stays behind Link.
@@ -250,6 +299,32 @@ int main(void)
                 camera_recenter = 0;
             }
         }
+        if (arrival_walk > 0) arrival_walk -= steps;
+
+        // Exits (Player_HandleExitsAndVoids): the floor under Link or a wall
+        // he touches leads to another scene. An exit only works once Link has
+        // been off it, so arriving next to one does not send him straight back.
+        if (use_scene && fade == 0) {
+            int ts, tsp;
+            if (!scene_exit_at(player.x, player.y, player.z, 15.0f, 22.0f, &ts, &tsp))
+                exit_armed = 1;
+            else if (exit_armed && ts >= 0) {
+                fade = FADE_FRAMES;
+                next_scene = ts;
+                next_spawn = tsp;
+            }
+        }
+        if (fade > 0 && --fade == 0) {
+            // Black: load the next scene and place Link at its spawn.
+            if (scene_load(next_scene))
+                place_player(&player, &cam, next_spawn);
+            exit_armed = 0;
+            fade = -FADE_FRAMES;
+        } else if (fade < 0) {
+            fade++;
+        }
+        setBrightness(1, fade > 0 ? -16 * (FADE_FRAMES - fade) / FADE_FRAMES
+                       : fade < 0 ? -16 * -fade / FADE_FRAMES : 0);
         music_update(steps);
         const u32 t_update = cpuGetTiming();
 
@@ -285,8 +360,12 @@ int main(void)
         glLoadIdentity();
         // Interpolate between the last two 20 Hz camera updates for smooth 60 fps.
         float eye[3], at[3];
-        oot_camera_view(&cam, (sim_step % 3) / 3.0f, eye, at);
-        if (use_scene) scene_camera_clip(at, eye);   // keep the camera out of walls
+        if (scene_is_prerendered()) {
+            scene_fixed_camera(eye, at);             // the background's camera
+        } else {
+            oot_camera_view(&cam, (sim_step % 3) / 3.0f, eye, at);
+            if (use_scene) scene_camera_clip(at, eye);   // keep the camera out of walls
+        }
         gluLookAt(eye[0] * OOT_TO_DS, eye[1] * OOT_TO_DS, eye[2] * OOT_TO_DS,
                   at[0] * OOT_TO_DS, at[1] * OOT_TO_DS, at[2] * OOT_TO_DS,
                   0.0f, 1.0f, 0.0f);
@@ -319,8 +398,9 @@ int main(void)
         // Polygon/vertex RAM use this frame (the DS caps them at 2048/6144).
         glGetInt(GL_GET_POLYGON_RAM_COUNT, &polygons);
         glGetInt(GL_GET_VERTEX_RAM_COUNT, &vertices);
-        // W-buffering gives better depth precision for this 3D scene.
-        glFlush(GL_WBUFFERING);
+        // W-buffering gives better depth precision for the 3D scene. The
+        // pre-rendered rooms' background depth is in Z-buffer form.
+        glFlush(scene_is_prerendered() ? 0 : GL_WBUFFERING);
     }
 
     return 0;

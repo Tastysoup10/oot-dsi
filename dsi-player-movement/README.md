@@ -66,11 +66,11 @@ The root translation is scaled by 0.64, as the game does for child Link. A `.nds
 
 ## Optional: Kokiri Forest
 
-`source/scene.c` can load a whole OOT scene converted from your extraction. Generate it from the repository root:
+`source/scene.c` can load OOT scenes converted from your extraction. Generate them from the repository root:
 
 `python scripts/convert_scene.py --preview scene_preview.png`
 
-This writes `source/scene_model.h` (gitignored). The default scene is Kokiri Forest (`overworld/spot04`), and it contains:
+This writes `source/scene_model.h` (gitignored). By default it holds Kokiri Forest (`overworld/spot04`) and the six buildings it leads into (see [Buildings](#buildings)). Kokiri Forest contains:
 - all 3 rooms: 28 chunks split into 76 cullable clusters, 2,659 triangles
 - 61 textures, 125 KiB of VRAM bank B
 - the collision mesh: 1,661 solid polygons in a 256-unit grid
@@ -100,6 +100,28 @@ When the header is present:
 - The bottom screen shows the hardware polygon and vertex RAM use against the DS limits of 2048 and 6144. Kokiri Forest uses about 850–1550 polygons with Link included.
 
 Not converted yet: the skybox, animated actors (the Kokiri, Mido and Saria), grass and bushes that can be cut, and room loading/unloading. All rooms are always resident. The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
+
+### Buildings
+
+Walking through a doorway in Kokiri Forest enters the building, and walking out of it returns to the forest. Six buildings are converted: Link's house, the shop, the Know-It-All Brothers', the Twins', Mido's and Saria's houses.
+
+- **Exits** work as in `Player_HandleExitsAndVoids`:
+  - Each collision polygon carries its surface type's exit number. The floor under Link or a wall he touches leads to entry `n - 1` of the scene's exit list.
+  - The converter resolves the exit list's entrance names (`ENTR_LINKS_HOUSE_1`...) to a converted scene and spawn point. Exits to scenes that are not converted, such as the Lost Woods and the Deku Tree, do nothing.
+  - The screen fades out while Link keeps walking, the scene loads, and it fades back in.
+  - Spawns with start mode 14/15 make Link walk a few steps in, as when entering through a door.
+  - An exit only works once Link has stepped off it, so arriving next to one does not send him straight back.
+- **Pre-rendered rooms**: the buildings are `RoomShapeImageSingle` rooms. The game draws them as a background image with a fixed camera. It first draws the room's simple geometry for depth only, then copies the image over it, so Link is hidden behind furniture. The DS does the same with its rear-plane bitmap:
+  - The background JPEG is decoded and scaled to 256×192 (`scripts/scene_tools.py`, so no image library is needed). It becomes the rear-plane colour in VRAM C.
+  - The room's depth geometry is rasterised on the PC from the scene's fixed camera (`CAM_SET_PREREND_FIXED`: position, angles, field of view). This gives the DS Z-buffer value of every pixel, which becomes the rear-plane depth in VRAM D.
+  - The frame is cleared to that picture and depth, so Link is drawn in front of or behind the room exactly where the game draws him.
+  - These rooms use Z-buffering with a 1–64 DS-unit projection for depth precision. The forest uses W-buffering.
+  - The bottom-screen text moved to VRAM H to free banks C and D.
+  - Colour and depth are LZ77-compressed (decompressed by the DS BIOS): 608 KiB for all six.
+  - The converter checks the camera by comparing the background's edges with the depth image's silhouettes. For every building they line up best at zero offset.
+- Not converted yet: the first-person look-around camera (`CAM_SET_PREREND_PIVOT`), the people and items inside, and the shop's browsing camera.
+
+`AUTOPLAY_TEST` is unchanged. The transitions were tested on a PC: Link was walked through every doorway and back out using the converted collision data, and each time he arrived at the right building and back at the right forest spawn.
 
 ## Optional: music
 
