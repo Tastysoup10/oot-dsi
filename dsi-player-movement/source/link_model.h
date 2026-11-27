@@ -15,7 +15,7 @@
 #define LINK_ANIM_STRIDE (22 * 3 + 1)
 
 // Order must match DEFAULT_ANIMS in scripts/convert_link_child.py.
-enum { LINK_ANIM_WAIT, LINK_ANIM_WALK, LINK_ANIM_RUN };
+enum { LINK_ANIM_WAIT, LINK_ANIM_WALK, LINK_ANIM_RUN, LINK_ANIM_ROLL, LINK_ANIM_COUNT };
 
 typedef struct {
     s16 x, y, z;        // joint position, model units (raw N64 values)
@@ -47,6 +47,10 @@ int link_model_anim_frames(int anim);
 // Sample an animation at a fractional frame (frame_fx is 24.8 fixed point),
 // interpolating between frames and wrapping around the loop.
 void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE]);
+
+// out = a + (b - a) * weight / 256, rotations taking the shortest way round.
+// out may alias a or b.
+void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_STRIDE]);
 
 // Draw Link in the given pose at the current modelview matrix. Model units
 // are raw N64 units with 4096 = 1.0, so child Link is about 1.2 units tall.

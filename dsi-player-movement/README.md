@@ -4,27 +4,34 @@ Player-controller and animation prototype for the native DSi Ocarina of Time por
 
 ## Controls
 
-- D-pad: move in four directions
-- B: run
-- A: jump
+The controls follow child Link's ground controls in Ocarina of Time:
+
+- D-pad: move relative to the camera (8 directions). The D-pad counts as a full stick tilt, so Link runs.
+- Y + D-pad: walk (stands in for a partial stick tilt)
+- A while moving: roll
+- L: centre the camera behind Link (like Z-targeting with nothing to target)
 - START: exit
 
-No C-stick or shoulder buttons are used.
+There is no jump button, as in the original. Link only jumps by running off ledges, and this test has none.
+
+Movement uses the decompilation's values for child Link in Kokiri boots, converted from OOT's 20 Hz logic to 60 Hz:
+- speed curve from stick tilt, capped at 5.5 units per frame
+- acceleration of 2.0, plus braking and turning steps
+- a near-instant stop when the stick is released
+- turning in place from standing
+- braking before reversing direction (over 135°)
+- walk/run animation blending above speed 3.7, with the cycle rate tied to speed
+- a roll that lasts 20 animation frames at 1.25× speed
+
+The camera keeps a fixed distance behind Link and swings behind him while he runs. It is an approximation of OOT's camera, not a port of it.
 
 ## What this prototype tests
 
-- A player state with position, facing angle, vertical velocity, and grounded state
-- Four-direction movement with normalized diagonal speed
-- Walking and running speeds
-- A basic jump arc and landing
-- A third-person camera that follows the player
-- A reusable `SkeletonPose` data structure for limb rotations
-- A separate pose-builder module (`source/skeleton.c` / `source/skeleton.h`)
-- A hierarchical placeholder rig: torso parents the head and arms; hips parent both legs
-- Procedural leg and arm movement while walking or running
+- OOT-style ground movement in OOT units and binary angles: separate movement and facing yaw, an acceleration curve, braking, and a roll state
+- Camera-relative 8-way movement and a following camera
+- Animation sampling with frame interpolation, walk/run blending, and crossfades between states (with the generated model)
+- A hierarchical placeholder rig with procedural limb swing, used when no model has been generated
 - Bounds against the edge of the test terrain
-
-The player is original placeholder geometry. This milestone introduces a small hierarchical rig and separates pose calculation from rendering. It is still a prototype: it does not yet load animation clips, skin arbitrary meshes, or reproduce Ocarina of Time's animation format.
 
 ## Relationship to the OOT source
 
@@ -39,12 +46,12 @@ This prototype reimplements a small, independent test of those concepts. It does
 1. Extract your NTSC 1.2 ROM with ZeldaRET's `make setup VERSION=ntsc-1.2`, and place the `extracted/ntsc-1.2` folder at the root of this repository (it is gitignored).
 2. From the repository root, run:
    `python scripts/convert_link_child.py --preview link_preview.png`
-   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, flat per-material colours, and the `wait`, `walk`, and `run` player animations. The preview is a PC render of the posed model, which you can use to check the conversion.
+   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, flat per-material colours, and the `wait`, `walk`, `run`, and `landing_roll` player animations. The preview is a PC render of the posed model, which you can use to check the conversion.
 3. Build as usual. When the header exists, Link replaces the placeholder rig and plays wait/walk/run animations according to your input. Without it, the placeholder is used, so CI builds still work.
 
 How it works: Link's mesh is skinned across limbs, so on the N64 a single triangle can use vertices from two limb matrices. The converter replays each display list's vertex buffer to record which of the 18 limb matrices transforms each vertex. On the DS, every limb matrix is built with the hardware matrix stack and stored in slots 12–29, and the mesh restores the right slot before each vertex.
 
-Limitations: there are no textures yet (each material uses its average texel colour times the combiner colours), the face uses default eyes and mouth, and there is no jump animation. A `.nds` built with the model contains Nintendo data, so keep it local.
+Limitations: there are no textures yet (each material uses its average texel colour times the combiner colours), the face uses default eyes and mouth, and the root translation is scaled by 0.64 as the game does for child Link. A `.nds` built with the model contains Nintendo data, so keep it local.
 
 ## Build and test
 

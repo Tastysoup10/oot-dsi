@@ -9,3 +9,4 @@ link_child_model.h
 *.nds
 *.elf
 dsi-*/build/
+__pycache__/

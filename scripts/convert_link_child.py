@@ -362,7 +362,10 @@ def build(root, lod):
 
 ANIM_DIR = "assets/misc/link_animetion"
 ANIM_STRIDE = 22 * 3 + 1  # root translation + 21 limb rotations + face index
-DEFAULT_ANIMS = ("wait", "walk", "run")
+DEFAULT_ANIMS = ("wait", "walk", "run", "landing_roll")
+# Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
+# scales the root translation by 0.64 so his feet reach the ground.
+CHILD_ROOT_SCALE = 0.64
 
 
 def load_animation(root, short):
@@ -490,7 +493,7 @@ def pose_matrices(limbs, anim, frame):
     def walk(i, parent):
         while i != LIMB_DONE:
             l = limbs[i]
-            pos = d[0:3] if i == 0 and anim else l["pos"]
+            pos = [v * CHILD_ROOT_SCALE for v in d[0:3]] if i == 0 and anim else l["pos"]
             rot = d[3 + i * 3:6 + i * 3]
             m = mat_mul(parent, mat_translate_rotate_zyx(pos, rot))
             if l["mtx"] >= 0:
@@ -506,7 +509,7 @@ def write_preview(path, limbs, conv, anims):
     by_name = {a["name"]: a for a in anims}
     # (title, animation, frame, camera yaw)
     panels = [("wait", 0, 0.0), ("wait", 0, math.pi / 2), ("wait", 0, math.pi)]
-    for name in ("walk", "run"):
+    for name in ("walk", "run", "landing_roll"):
         if name in by_name:
             panels.append((name, 0, math.pi / 2))
             panels.append((name, by_name[name]["frames"] // 2, math.pi / 2))

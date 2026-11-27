@@ -9,12 +9,21 @@
 #define LINK_MODEL_PRESENT 0
 #endif
 
+void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_STRIDE])
+{
+    for (int i = 0; i < 3; i++)
+        out[i] = a[i] + (((b[i] - a[i]) * weight) >> 8);
+    for (int i = 3; i < LINK_ANIM_STRIDE - 1; i++)
+        out[i] = (s16)(a[i] + (((s16)(b[i] - a[i]) * weight) >> 8));
+    out[LINK_ANIM_STRIDE - 1] = weight < 128 ? a[LINK_ANIM_STRIDE - 1] : b[LINK_ANIM_STRIDE - 1];
+}
+
 #if LINK_MODEL_PRESENT
 
 #define LIMB_DONE 255
 
 _Static_assert(LINK_CHILD_LIMB_COUNT * 3 + 4 == LINK_ANIM_STRIDE, "animation stride mismatch");
-_Static_assert(LINK_CHILD_ANIM_COUNT == 3, "regenerate link_child_model.h");
+_Static_assert(LINK_CHILD_ANIM_COUNT == LINK_ANIM_COUNT, "regenerate link_child_model.h");
 _Static_assert(LINK_MTX_SLOT_BASE + LINK_CHILD_MTX_COUNT <= 31, "matrix stack has 31 slots");
 
 int link_model_available(void) { return 1; }
@@ -60,7 +69,9 @@ static void build_limb_matrices(int limb, const s16 *pose)
         const LinkLimb *l = &link_child_limbs[limb];
         glPushMatrix();
         if (limb == 0)
-            glTranslatef32(pose[0], pose[1], pose[2]);
+            // Child Link shares adult animations; the game scales the root
+            // translation by 0.64 (Player_OverrideLimbDrawGameplayCommon).
+            glTranslatef32((pose[0] * 41) >> 6, (pose[1] * 41) >> 6, (pose[2] * 41) >> 6);
         else
             glTranslatef32(l->x, l->y, l->z);
         const s16 *rot = &pose[3 + limb * 3];
