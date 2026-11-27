@@ -8,6 +8,13 @@
 #include <math.h>
 #include <nds.h>
 #include "skeleton.h"
+#include "link_model.h"
+
+// Animation playback rates in 24.8 fixed-point frames per vblank. OOT plays
+// player animations at its 20 Hz game rate, i.e. 1/3 frame per 60 Hz vblank.
+#define ANIM_RATE_WAIT (256 / 3)
+#define ANIM_RATE_WALK (256 / 2)
+#define ANIM_RATE_RUN  (256 * 2 / 3)
 
 #define PI 3.14159265358979323846f
 #define TERRAIN_CELLS 16
@@ -24,7 +31,23 @@ typedef struct {
     float walk_phase;
     int moving;
     SkeletonPose pose;
+    int anim;          // LINK_ANIM_* when the extracted model is available
+    int anim_frame_fx; // 24.8 fixed-point frame position
 } Player;
+
+static void draw_link(const Player *p)
+{
+    s16 pose[LINK_ANIM_STRIDE];
+    link_model_sample(p->anim, p->anim_frame_fx, pose);
+
+    glPushMatrix();
+    glTranslatef(p->x, p->y_offset, p->z);
+    // OOT models face +Z; this prototype's yaw is 0 when facing -Z and
+    // increases clockwise seen from above.
+    glRotateY(180.0f - p->yaw);
+    link_model_draw(pose);
+    glPopMatrix(1);
+}
 
 static void draw_box(float sx, float sy, float sz)
 {
@@ -166,6 +189,15 @@ static void update_player(Player *p, uint16_t held, uint16_t down)
     }
     skeleton_build_walk_pose(&p->pose, p->walk_phase, p->moving);
 
+    const int anim = !p->moving ? LINK_ANIM_WAIT : (held & KEY_B) ? LINK_ANIM_RUN : LINK_ANIM_WALK;
+    if (anim != p->anim) {
+        p->anim = anim;
+        p->anim_frame_fx = 0;
+    }
+    p->anim_frame_fx += anim == LINK_ANIM_WAIT ? ANIM_RATE_WAIT
+                      : anim == LINK_ANIM_RUN  ? ANIM_RATE_RUN : ANIM_RATE_WALK;
+    p->anim_frame_fx %= link_model_anim_frames(anim) << 8;
+
     if ((down & KEY_A) && p->grounded) {
         p->vertical_velocity = 0.19f;
         p->grounded = 0;
@@ -202,7 +234,8 @@ int main(void)
     gluPerspective(60.0f, 256.0f / 192.0f, 0.1f, 50.0f);
     glMatrixMode(GL_MODELVIEW);
 
-    Player player = { 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 0.0f, 0 };
+    Player player = { 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 0.0f, 0, {0}, LINK_ANIM_WAIT, 0 };
+    const int use_link = link_model_available();
     int frames = 0;
 
     while (1) {
@@ -227,16 +260,29 @@ int main(void)
         printf("A: jump\n");
         printf("START: exit\n\n");
         printf("Pos: %.2f, %.2f\n", player.x, player.z);
-        printf("Facing: %.0f deg", player.yaw);
+        printf("Facing: %.0f deg\n\n", player.yaw);
+        if (use_link)
+            printf("Model: child Link, %d tris\nAnim: %s frame %d",
+                   link_model_triangle_count(),
+                   player.anim == LINK_ANIM_WAIT ? "wait" : player.anim == LINK_ANIM_RUN ? "run" : "walk",
+                   player.anim_frame_fx >> 8);
+        else
+            printf("Model: placeholder\n(run convert_link_child.py)");
 
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         gluLookAt(cam_x, 2.8f, cam_z,
                   player.x, 0.65f + player.y_offset, player.z,
                   0.0f, 1.0f, 0.0f);
+        // Light 0 is set after the camera so its direction is in world space:
+        // from above and slightly in front of the player, towards -Z.
+        glLight(0, RGB15(31, 31, 31), floattov10(0.25f), floattov10(-0.75f), floattov10(-0.6f));
         glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
         draw_terrain();
-        draw_player(&player);
+        if (use_link)
+            draw_link(&player);
+        else
+            draw_player(&player);
         // W-buffering gives better depth precision for this 3D scene.
         glFlush(GL_WBUFFERING);
     }

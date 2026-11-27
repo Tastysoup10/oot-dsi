@@ -1,0 +1,11 @@
+# Copyrighted game data: never commit ROMs or anything extracted from them.
+*.z64
+*.n64
+*.v64
+/extracted/
+# Generated locally from extracted assets by scripts/convert_link_child.py
+link_child_model.h
+# DS build outputs (a local build can embed the generated model)
+*.nds
+*.elf
+dsi-*/build/

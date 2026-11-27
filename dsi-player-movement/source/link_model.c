@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: CC0-1.0
+// Skinned, animated child Link renderer. See link_model.h.
+#include "link_model.h"
+
+#if __has_include("link_child_model.h")
+#include "link_child_model.h"
+#define LINK_MODEL_PRESENT 1
+#else
+#define LINK_MODEL_PRESENT 0
+#endif
+
+#if LINK_MODEL_PRESENT
+
+#define LIMB_DONE 255
+
+_Static_assert(LINK_CHILD_LIMB_COUNT * 3 + 4 == LINK_ANIM_STRIDE, "animation stride mismatch");
+_Static_assert(LINK_CHILD_ANIM_COUNT == 3, "regenerate link_child_model.h");
+_Static_assert(LINK_MTX_SLOT_BASE + LINK_CHILD_MTX_COUNT <= 31, "matrix stack has 31 slots");
+
+int link_model_available(void) { return 1; }
+int link_model_triangle_count(void) { return LINK_CHILD_TRI_COUNT; }
+
+int link_model_anim_frames(int anim)
+{
+    return link_child_anims[anim].frames;
+}
+
+void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
+{
+    const LinkAnim *a = &link_child_anims[anim];
+    const int frames = a->frames;
+    int f0 = (frame_fx >> 8) % frames;
+    if (f0 < 0) f0 += frames;
+    const int f1 = (f0 + 1) % frames;
+    const int t = frame_fx & 0xFF;
+    const s16 *p = a->data + f0 * LINK_ANIM_STRIDE;
+    const s16 *q = a->data + f1 * LINK_ANIM_STRIDE;
+
+    // Root translation: plain linear interpolation.
+    for (int i = 0; i < 3; i++)
+        pose[i] = p[i] + (((q[i] - p[i]) * t) >> 8);
+    // Rotations: interpolate along the shortest way round the circle.
+    for (int i = 3; i < LINK_ANIM_STRIDE - 1; i++) {
+        const s16 diff = (s16)(q[i] - p[i]);
+        pose[i] = (s16)(p[i] + ((diff * t) >> 8));
+    }
+    pose[LINK_ANIM_STRIDE - 1] = p[LINK_ANIM_STRIDE - 1];
+}
+
+// N64 angle (0x10000 per circle) to libnds angle (32768 per circle).
+static inline int to_nds_angle(s16 a) { return a >> 1; }
+
+// Mirrors SkelAnime_DrawFlex: each limb is T(jointPos) * Rz * Ry * Rx relative
+// to its parent. The root limb's position comes from the animation. Instead of
+// drawing per limb, each limb's final matrix is stored in a hardware stack
+// slot so the skinned mesh can pick matrices per vertex afterwards.
+static void build_limb_matrices(int limb, const s16 *pose)
+{
+    while (limb != LIMB_DONE) {
+        const LinkLimb *l = &link_child_limbs[limb];
+        glPushMatrix();
+        if (limb == 0)
+            glTranslatef32(pose[0], pose[1], pose[2]);
+        else
+            glTranslatef32(l->x, l->y, l->z);
+        const s16 *rot = &pose[3 + limb * 3];
+        glRotateZi(to_nds_angle(rot[2]));
+        glRotateYi(to_nds_angle(rot[1]));
+        glRotateXi(to_nds_angle(rot[0]));
+        if (l->mtx >= 0)
+            glStoreMatrix(LINK_MTX_SLOT_BASE + l->mtx);
+        if (l->child != LIMB_DONE)
+            build_limb_matrices(l->child, pose);
+        glPopMatrix(1);
+        limb = l->sibling;
+    }
+}
+
+static inline u32 pack_normal(int x, int y, int z)
+{
+    // N64 normals are s8 (127 = 1.0); v10 uses 512 = 1.0.
+    return (u32)((x * 4) & 0x3FF) | ((u32)((y * 4) & 0x3FF) << 10) |
+           ((u32)((z * 4) & 0x3FF) << 20);
+}
+
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
+{
+    glPushMatrix();
+    build_limb_matrices(0, pose);
+
+    for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
+        const LinkBatch *batch = &link_child_batches[b];
+        const rgb diffuse = RGB15(batch->r >> 3, batch->g >> 3, batch->b >> 3);
+        if (batch->lit) {
+            glMaterialf(GL_AMBIENT, RGB15(batch->r >> 4, batch->g >> 4, batch->b >> 4));
+            glMaterialf(GL_DIFFUSE, diffuse);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0);
+        } else {
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+        }
+
+        int current = -1;
+        const LinkVertex *v = &link_child_vertices[batch->first];
+        glBegin(GL_TRIANGLES);
+        for (int i = 0; i < batch->count; i++, v++) {
+            // Matrix commands are allowed between vertices; this is what
+            // lets one triangle span two limbs, as on the N64.
+            if (v->mtx != current) {
+                current = v->mtx;
+                glRestoreMatrix(LINK_MTX_SLOT_BASE + current);
+            }
+            if (batch->lit)
+                glNormal(pack_normal(v->a, v->b, v->c));
+            else
+                glColor3b(v->a, v->b, v->c);
+            glVertex3v16(v->x, v->y, v->z);
+        }
+        glEnd();
+    }
+
+    glPopMatrix(1);
+}
+
+#else  // no generated model: the prototype keeps its placeholder rig
+
+int link_model_available(void) { return 0; }
+int link_model_triangle_count(void) { return 0; }
+int link_model_anim_frames(int anim) { (void)anim; return 1; }
+void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
+{
+    (void)anim; (void)frame_fx;
+    for (int i = 0; i < LINK_ANIM_STRIDE; i++) pose[i] = 0;
+}
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE]) { (void)pose; }
+
+#endif
