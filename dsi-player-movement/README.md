@@ -27,14 +27,14 @@ There is no jump button, as in the original. In Kokiri Forest (when the scene ha
 - climbs ladders and vines: push into one to grab it, then D-pad up/down (and left/right on vines), and climb off at the top or bottom
 - voids out (returns to the entrance) if he falls out of the map
 
-Values come from the decompilation's `z_player.c`, `z_player_lib.c` and child Link's `sAgeProperties`, converted from OOT's 20 Hz logic to 60 Hz:
+Values come from the decompilation's `z_player.c`, `z_player_lib.c` and child Link's `sAgeProperties`, converted from OOT's 20 Hz logic to 60 Hz. Link's animations advance 1.5 frames per 20 Hz frame at play speed 1, as `LinkAnimation_Update` does (`R_UPDATE_RATE * 0.5`):
 - ground movement: speed curve and 5.5 cap, acceleration, turning, braking, walk/run blending, and the roll
 - automatic jump: drop over 20, speed over 3, vertical speed 7.5 at a full run, gravity -1
 - ledge heights: hop below 27, `100step_up` below 39, `150step_up` below 47, and the jump-grab from there up to 71
 - ladders: 15-unit rungs, and the child ladder animations with their root motion
 - the sword: the forward slash and the combo from `D_80854190`
 
-The code is in `source/player.c`. Some parts are approximations and are marked in the code: backpedalling speed, sheathing after 3 seconds, and the jump-grab shown as a pull-up.
+The code is in `source/player.c`. Some parts are approximations and are marked in the code: sheathing after 3 seconds, the jump-grab shown as a pull-up, and stopping at once after a side hop lands.
 
 ## What this prototype tests
 
@@ -162,7 +162,13 @@ Not yet: turning the head and body towards Link, talking, walking routines, the 
   - pressing L locks onto the target under the arrow, or starts Parallel if there is none
   - after L is released, the lock-on lasts 5 more game frames, so a quick second press switches to the next target
   - the lock-on is released once Link is further than `sqrt(range × leash range)` from the target (about 103 units for most characters). The leash is ignored for the first 10 frames of a lock-on.
-- **Link** turns to face the target at `Player_UpdateShapeYaw`'s rate and strafes around it with the Z-targeting movement and animations.
+- **Link** turns to face the target at `Player_UpdateShapeYaw`'s rate. He moves with the game's Z-targeting movement actions and animations (linear stick speed, child Link's boot values):
+  - side walk (`Player_Action_80840DE4`): 0.4× the target speed, with its animation played forwards or backwards by the side he moves to. Y + D-pad gives the side walk; the full D-pad is too fast for it.
+  - side run (`Player_Action_8084193C`): above 4.9, at 0.9× the target speed, blending the left and right side-run animations.
+  - in Parallel mode (nothing targeted), forward runs (`Player_Action_8084227C`), and straight back runs backwards at up to 1.5× the speed (`Player_Action_808414F8`), braking with the back-brake animations when let go at speed.
+  - turning round stops him first, then he sets off the other way.
+  
+  Locked onto a friendly actor, the game only ever side-walks or side-runs, in any direction.
   - A with left, right or back does a side hop or a backflip (`func_8083BCD0`): 8.5 speed and 3.5 upward speed for hops, 6.0 and 5.8 for the backflip, with the fighter jump animations and their landings.
   - A with no direction or forward rolls. The game's jump attack (A while holding the sword out) is not done yet.
   - In the pre-rendered rooms there are no hops, as indoors in the game.
@@ -172,10 +178,12 @@ Not yet: turning the head and body towards Link, talking, walking routines, the 
   - its pitch depends on the distance and the target's height
 - **The reticle**: four triangles converge on the target, then spin around it. When the lock-on ends, they fade out. They are drawn in screen space in front of the scene. The triangle and arrow shapes are drawn by the prototype; the game's models are not used.
 
-Tested on a PC (the player, targeting and camera code run against a test character): lock-on, the leash distance, Parallel, the side hops and backflip, and the lock-on camera keeping the target in view while Link circles it.
+Tested on DSi hardware: lock-on, switching, the side hops and backflip, the camera and the reticle. The movement actions were tested on a PC (the player, targeting and camera code run against a test character): each action is reached as in the game, and Parallel back-running brakes when released.
+
+Circling a friendly character drifts outwards, and the lock-on is released after about a second of side-running. As far as the decompiled code shows, the game does the same: the D-pad moves Link relative to the camera, the lock-on camera lets the target sit 25–45° off the centre of the view, and friendly characters have a short leash.
 
 Not yet:
-- the game's movement actions while Z-targeting (side-walking at 0.4× speed, the targeting run), so strafing uses the prototype's Parallel movement and can drift away from a target until the leash releases it
+- the sword-drawn versions of the side walk and side run animations (the sheathed ones are used)
 - enemies (hostile lock-on and its camera)
 - Navi
 - the jump attack

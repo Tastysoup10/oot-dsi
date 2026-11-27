@@ -22,7 +22,23 @@ typedef enum {
     PS_ATTACK,      // Kokiri Sword slash
 } PlayerState;
 
-typedef enum { POSE_WAIT, POSE_MOVE, POSE_PARALLEL, POSE_CLIP } PoseKind;
+typedef enum {
+    POSE_WAIT, POSE_MOVE, POSE_PARALLEL, POSE_CLIP,
+    POSE_SIDE_WALK,     // Z-targeting side walk (its own frame counter)
+    POSE_SIDE_RUN,      // Z-targeting side run: left/right pair blended
+    POSE_BACK,          // running backwards: back walk blended with back run
+} PoseKind;
+
+// Z-targeting movement actions (the friendly lock-on / Parallel ones).
+typedef enum {
+    ZM_IDLE,            // Player_Action_808407CC
+    ZM_SIDE_WALK,       // Player_Action_80840DE4
+    ZM_SIDE_RUN,        // Player_Action_8084193C
+    ZM_RUN,             // Player_Action_8084227C: running forward while Z-targeting
+    ZM_BACK_WALK,       // Player_Action_808414F8: running backwards (Parallel)
+    ZM_BACK_BRAKE,      // Player_Action_8084170C
+    ZM_BACK_BRAKE_END,  // Player_Action_808417FC
+} ZMove;
 
 typedef struct {
     // World state (OOT world units; per-frame values are per 20 Hz frame).
@@ -44,6 +60,9 @@ typedef struct {
     float focus[3];     // the locked-on actor's focus point (ztarget == 2)
     int indoors;        // set by the caller: no side hops or backflips (ROOM_TYPE_INDOORS)
     int hop;            // in a side hop (1 left, 3 right) or backflip (2), else 0
+    ZMove zmove;        // movement action while Z-targeting on the ground
+    float zframe;       // side walk animation frame
+    float side_blend, side_blend_target;    // side run: 0 right, 1 left (unk_870 / unk_874)
 
     // One-shot / looping clips (jumping, climbing, attacks...).
     int clip;

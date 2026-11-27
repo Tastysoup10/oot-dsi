@@ -28,9 +28,13 @@
 #define ROLL_MIN_SPEED   3.0f
 #define WALK_ANIM_FRAMES 29.0f
 #define RUN_ANIM_FRAMES  20.0f
-#define BACK_WALK_SPEED  3.0f   // approximation: backpedalling while Z-targeting
 #define STICK_FULL 60.0f        // the D-pad acts as a full stick tilt
 #define STICK_WALK 45.0f        // Y + D-pad: partial tilt
+#define STICK_Z_WALK 30.0f      // Y + D-pad while Z-targeting: a smaller tilt, so the
+                                // side walk is reachable (full tilt side-runs)
+// LinkAnimation_Update advances Link's animations by playSpeed *
+// R_UPDATE_RATE * 0.5 = 1.5 frames per 20 Hz game frame.
+#define LINK_ANIM_RATE 1.5f
 
 // ---- Air ---------------------------------------------------------------------
 #define GRAVITY          -1.0f  // REG(68)
@@ -66,6 +70,15 @@
 #define HOP_VEL_SIDE     3.5f
 #define HOP_VEL_BACK     5.8f
 #define HOP_ANIM_SPEED   (2.0f / 3.0f)  // Player_AnimPlayOnceAdjusted
+#define Z_SIDE_RUN_SPEED  4.9f  // above this target speed: side run instead of side walk
+#define Z_SIDE_WALK_SPEED 4.0f  // side run drops back to a side walk below this...
+#define Z_SIDE_WALK_MIN   3.6f  // ...once slower than this
+#define Z_BACK_BRAKE_SPEED 6.0f // running backwards faster than this brakes on release
+#define SIDE_WALK_FRAMES 29.0f
+#define SIDE_WALK_RATE    2.0f  // MREG(95) for child Link
+#define SIDE_RUN_BASE     1.0f  // REG(30)
+#define SIDE_RUN_PER_SPEED 0.3f // REG(32)
+#define BACK_RUN_FRAMES  16.0f
 
 // ---- Sword --------------------------------------------------------------------
 #define SHEATHE_FRAMES   60     // approximation: sheathe after 3 s without attacking
@@ -141,7 +154,7 @@ static void play_clip(Player *p, int anim, float speed, int loop, int root_motio
 static int advance_clip(Player *p)
 {
     const float last = (float)(link_model_anim_frames(p->clip) - 1);
-    p->clip_frame += p->clip_speed * DT;
+    p->clip_frame += p->clip_speed * LINK_ANIM_RATE * DT;
     if (p->clip_loop) {
         while (p->clip_frame > last) p->clip_frame -= last;
         while (p->clip_frame < 0.0f) p->clip_frame += last;
@@ -200,6 +213,27 @@ static void update_pose(Player *p)
             if (rel > 0) f = frames - f;
         }
         link_model_sample(p->pose_clip, frame_fx(f), target);
+    } else if (p->pose_kind == POSE_SIDE_WALK) {
+        const int anim = p->sword_out ? LINK_ANIM_SIDE_WALK : LINK_ANIM_SIDE_WALK_FREE;
+        link_model_sample(anim, frame_fx(p->zframe), target);
+    } else if (p->pose_kind == POSE_SIDE_RUN) {
+        // func_80841860: the right and left side runs at phase * 16/29,
+        // blended by side_blend.
+        s16 left[LINK_ANIM_STRIDE];
+        const float f = p->phase * (16.0f / WALK_ANIM_FRAMES);
+        link_model_sample(LINK_ANIM_SIDE_RUN_R, frame_fx(f), target);
+        link_model_sample(LINK_ANIM_SIDE_RUN_L, frame_fx(f), left);
+        link_model_blend(target, left, (int)(p->side_blend * 256.0f), target);
+    } else if (p->pose_kind == POSE_BACK) {
+        // func_80841138: back walk, with the back run weighted in above
+        // WALK_RUN_SPEED (read at phase * 16/29).
+        link_model_sample(LINK_ANIM_BACK_WALK, frame_fx(p->phase), target);
+        const float w = RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED);
+        if (w > 0.0f) {
+            s16 run[LINK_ANIM_STRIDE];
+            link_model_sample(LINK_ANIM_BACK_RUN, frame_fx(p->phase * (BACK_RUN_FRAMES / WALK_ANIM_FRAMES)), run);
+            link_model_blend(target, run, w >= 1.0f ? 256 : (int)(w * 256.0f), target);
+        }
     } else if (p->pose_kind == POSE_MOVE) {
         // func_80841EE4: walk and run share one phase; run is read at
         // phase * 20/29 and weighted in above WALK_RUN_SPEED.
@@ -230,6 +264,7 @@ static void enter_ground(Player *p, int morph)
     p->vel_y = 0.0f;
     p->y_visual = 0.0f;
     p->hop = 0;
+    p->zmove = ZM_IDLE;
     set_pose(p, p->speed > 0.0f ? POSE_MOVE : POSE_WAIT, -1, morph);
 }
 
@@ -522,6 +557,211 @@ static int check_ledges(Player *p, const SceneWall *w, int blocked, int has_inpu
     return 0;
 }
 
+// ---- Z-targeting movement ---------------------------------------------------------
+
+// Player_CalcSpeedAndYawFromControlStick, SPEED_MODE_LINEAR.
+static float linear_speed(float magnitude)
+{
+    const float s = magnitude * 0.8f * 0.14f;
+    return s > RUN_SPEED_LIMIT ? RUN_SPEED_LIMIT : s;
+}
+
+// Math_ScaledStepToS(&yaw, target, |diff| * 0.1), at 60 Hz.
+static s16 ease_angle(s16 v, s16 target)
+{
+    const int step = (int)(abs_s16((s16)(target - v)) * 0.1f * ANGLE_STEP_SCALE * DT);
+    return step_angle(v, target, step < 1 ? 1 : step);
+}
+
+// func_8083FD78 (friendly lock-on or Parallel, no bow). 1: switch to running
+// forward; -1: switch to running backwards; 0: stay.
+static int z_direction_check(const Player *p, float speed_target, s16 yaw_target)
+{
+    if (p->ztarget == 2) {
+        // func_8083FC68: needs more speed than the D-pad gives, so locked
+        // onto a friendly actor Link always side-walks or side-runs.
+        const float t = abs_s16((s16)(yaw_target - p->shape_yaw)) / 32768.0f;
+        if (speed_target > t * t * 50.0f + 6.0f) return 1;
+        if (speed_target > (1.0f - t) * 10.0f + 6.8f) return -1;
+        return 0;
+    }
+    // Parallel: within about 33 degrees of the Parallel direction runs
+    // forward; (almost) straight back runs backwards.
+    const u16 off = (u16)abs_s16((s16)(yaw_target - p->parallel_yaw));
+    if (speed_target != 0.0f && off < 6000) return 1;
+    if (speed_target > sinf(angle_to_rad((s16)(0x4000 - (off >> 1)))) * 200.0f) return -1;
+    return 0;
+}
+
+static void start_back_walk(Player *p, s16 yaw_target)
+{
+    p->zmove = ZM_BACK_WALK;    // func_8083CB2C
+    p->yaw = yaw_target;
+    p->phase = 0.0f;
+}
+
+static void update_z_move(Player *p, int has_input, s16 stick_yaw, u16 held)
+{
+    // Player_GetMovementSpeedAndYaw (linear). With no input the target yaw
+    // is the target actor or the Parallel direction.
+    float speed_target = has_input ? linear_speed((held & KEY_Y) ? STICK_Z_WALK : STICK_FULL) : 0.0f;
+    s16 yaw_target = has_input ? stick_yaw : p->parallel_yaw;
+    const int r = z_direction_check(p, speed_target, yaw_target);
+
+    switch (p->zmove) {
+    case ZM_IDLE:
+        p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
+        if (r > 0) { p->shape_yaw = p->yaw = yaw_target; p->zmove = ZM_RUN; }
+        else if (r < 0) start_back_walk(p, yaw_target);
+        else if (speed_target > Z_SIDE_RUN_SPEED) { p->zmove = ZM_SIDE_RUN; p->phase = 0.0f; }
+        else if (speed_target != 0.0f) p->zmove = ZM_SIDE_WALK;
+        break;
+
+    case ZM_SIDE_WALK: {
+        if (r > 0) { p->shape_yaw = p->yaw = yaw_target; p->zmove = ZM_RUN; break; }
+        if (r < 0) { start_back_walk(p, yaw_target); break; }
+        if (speed_target > Z_SIDE_RUN_SPEED) { p->zmove = ZM_SIDE_RUN; p->phase = 0.0f; break; }
+        if (speed_target == 0.0f && p->speed == 0.0f) { p->zmove = ZM_IDLE; p->yaw = p->shape_yaw; break; }
+        if (abs_s16((s16)(yaw_target - p->yaw)) > 0x4000) {
+            // Reversing: stop first, then set off the other way.
+            p->speed = step_to(p->speed, 0.0f, 1.5f * DT);
+            if (p->speed == 0.0f) p->yaw = yaw_target;
+        } else {
+            p->speed = asym_step_to(p->speed, speed_target * 0.4f, 1.5f * DT, 1.5f * DT);
+            p->yaw = ease_angle(p->yaw, yaw_target);
+        }
+        break;
+    }
+
+    case ZM_SIDE_RUN:
+        if (r > 0) { p->zmove = ZM_RUN; break; }
+        if (r < 0) { start_back_walk(p, yaw_target); break; }
+        if (p->speed < Z_SIDE_WALK_MIN && speed_target < Z_SIDE_WALK_SPEED) { p->zmove = ZM_SIDE_WALK; break; }
+        // func_80840138: blend towards the side Link is moving to.
+        if (speed_target > 0.0f) p->side_blend_target = (s16)(yaw_target - p->shape_yaw) < 0 ? 0.0f : 1.0f;
+        if (abs_s16((s16)(yaw_target - p->yaw)) > 0x4000) {
+            p->speed = step_to(p->speed, 0.0f, 3.0f * DT);
+            if (p->speed == 0.0f) p->yaw = yaw_target;
+        } else {
+            p->speed = asym_step_to(p->speed, speed_target * 0.9f, MOVE_ACCEL * DT, 3.0f * DT);
+            p->yaw = ease_angle(p->yaw, yaw_target);
+        }
+        break;
+
+    case ZM_RUN:
+        // func_8083C484: a sharp turn stops him first.
+        if (abs_s16((s16)(p->yaw - yaw_target)) > SHARP_TURN) {
+            p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
+            if (p->speed != 0.0f) break;
+            speed_target = 0.0f;
+            yaw_target = p->yaw;
+        }
+        if (speed_target != 0.0f && r <= 0) { p->zmove = ZM_IDLE; break; }
+        p->speed = asym_step_to(p->speed, speed_target, MOVE_ACCEL * DT, MOVE_DECEL * DT);
+        p->yaw = step_angle(p->yaw, yaw_target, (int)(TURN_STEP * ANGLE_STEP_SCALE * DT));
+        if (p->speed == 0.0f && speed_target == 0.0f) p->zmove = ZM_IDLE;
+        break;
+
+    case ZM_BACK_WALK:
+        if (r >= 0) {
+            // func_80841458: fast backwards running brakes; otherwise stop,
+            // then side-walk, side-run or run forward.
+            if (p->speed > Z_BACK_BRAKE_SPEED) {
+                p->zmove = ZM_BACK_BRAKE;
+                play_clip(p, LINK_ANIM_BACK_BRAKE, 1.0f, 0, 0);
+                break;
+            }
+            if (speed_target != 0.0f) {
+                p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
+                if (p->speed != 0.0f) break;
+                speed_target = 0.0f;
+            }
+            if (r != 0) p->zmove = ZM_RUN;
+            else if (speed_target > Z_SIDE_RUN_SPEED) { p->zmove = ZM_SIDE_RUN; p->phase = 0.0f; }
+            else p->zmove = ZM_SIDE_WALK;
+        } else {
+            // Backwards at up to 1.5x the target speed.
+            p->speed = asym_step_to(p->speed, speed_target * 1.5f, 1.5f * DT, 2.0f * DT);
+            p->yaw = ease_angle(p->yaw, yaw_target);
+            if (speed_target == 0.0f && p->speed == 0.0f) p->zmove = ZM_IDLE;
+        }
+        break;
+
+    case ZM_BACK_BRAKE: {
+        const int done = advance_clip(p);
+        p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
+        if (p->speed == 0.0f) {
+            p->yaw = p->shape_yaw;
+            if (r > 0) {
+                p->zmove = ZM_RUN;
+            } else if (speed_target != 0.0f || done) {
+                p->zmove = ZM_BACK_BRAKE_END;
+                play_clip(p, LINK_ANIM_BACK_BRAKE_END, 1.0f, 0, 0);
+            }
+        }
+        break;
+    }
+
+    case ZM_BACK_BRAKE_END:
+        if (advance_clip(p)) p->zmove = ZM_IDLE;
+        break;
+    }
+}
+
+// Animation for the Z-targeting movement actions.
+static void update_z_pose(Player *p)
+{
+    switch (p->zmove) {
+    case ZM_IDLE:
+        p->idle_frame += DT;
+        if (p->idle_frame >= link_model_anim_frames(LINK_ANIM_WAIT)) p->idle_frame = 0.0f;
+        set_pose(p, POSE_WAIT, -1, 1);
+        break;
+    case ZM_SIDE_WALK: {
+        // Player_Action_80840DE4: played forwards or backwards by the side
+        // Link moves to, at speed * MREG(95), over 29 frames.
+        const float dir = (s16)(p->yaw - p->shape_yaw) >= 0 ? 1.0f : -1.0f;
+        p->zframe += dir * p->speed * SIDE_WALK_RATE * LINK_ANIM_RATE * DT;
+        while (p->zframe >= SIDE_WALK_FRAMES) p->zframe -= SIDE_WALK_FRAMES;
+        while (p->zframe < 0.0f) p->zframe += SIDE_WALK_FRAMES;
+        set_pose(p, POSE_SIDE_WALK, -1, 1);
+        break;
+    }
+    case ZM_SIDE_RUN: {
+        // func_80841860
+        float rate = (SIDE_RUN_BASE + SIDE_RUN_PER_SPEED * p->speed) * ANGLE_STEP_SCALE;
+        if (rate > 7.25f) rate = 7.25f;
+        p->phase += rate * DT;
+        while (p->phase >= WALK_ANIM_FRAMES) p->phase -= WALK_ANIM_FRAMES;
+        p->side_blend = step_to(p->side_blend, p->side_blend_target, 0.3f * DT);
+        set_pose(p, POSE_SIDE_RUN, -1, 1);
+        break;
+    }
+    case ZM_BACK_WALK: {
+        // func_80841138
+        float rate = PHASE_BASE + PHASE_PER_SPEED * p->speed;
+        if (p->speed > WALK_RUN_SPEED && RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED) >= 1.0f)
+            rate = 1.2f + PHASE_PER_SPEED * (p->speed - WALK_RUN_SPEED);
+        p->phase += rate * ANGLE_STEP_SCALE * DT;
+        while (p->phase >= WALK_ANIM_FRAMES) p->phase -= WALK_ANIM_FRAMES;
+        set_pose(p, POSE_BACK, -1, 1);
+        break;
+    }
+    case ZM_RUN: {
+        float rate = PHASE_BASE + PHASE_PER_SPEED * p->speed;
+        if (p->speed > WALK_RUN_SPEED && RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED) >= 1.0f)
+            rate = 1.2f + PHASE_PER_SPEED * (p->speed - WALK_RUN_SPEED);
+        p->phase += rate * ANGLE_STEP_SCALE * DT;
+        while (p->phase >= WALK_ANIM_FRAMES) p->phase -= WALK_ANIM_FRAMES;
+        set_pose(p, p->speed > 0.0f ? POSE_MOVE : POSE_WAIT, -1, 1);
+        break;
+    }
+    case ZM_BACK_BRAKE:
+    case ZM_BACK_BRAKE_END:
+        break;      // the brake clips (play_clip set the pose)
+    }
+}
+
 static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit)
 {
     int dx = 0, dy = 0;
@@ -537,18 +777,19 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
     // strafe; locked on, turn to face the target and strafe around it.
     const int was_parallel = p->parallel;
     p->parallel = p->ztarget != 0;
-    if (p->parallel && !was_parallel) p->parallel_yaw = p->shape_yaw;
+    if (p->parallel && !was_parallel) {
+        p->parallel_yaw = p->shape_yaw;
+        // Already running: keep running (func_8083C858 picks the Z-targeting run).
+        p->zmove = p->speed > 0.0f ? ZM_RUN : ZM_IDLE;
+    }
     if (p->ztarget == 2) p->parallel_yaw = atan2_angle(p->focus[0] - p->x, p->focus[2] - p->z);
     const int stick_dir = has_input ? (int)((u16)((s16)(yaw_target - p->shape_yaw) + 0x2000) >> 14) : -1;
 
     float speed_target = has_input ? speed_from_stick((held & KEY_Y) ? STICK_WALK : STICK_FULL) : 0.0f;
-    if (p->parallel && has_input && abs_s16((s16)(yaw_target - p->parallel_yaw)) > 0x6000 &&
-        speed_target > BACK_WALK_SPEED)
-        speed_target = BACK_WALK_SPEED;
 
     if (p->state == PS_ROLL) {
         // Player_Action_Roll.
-        p->roll_frame += ROLL_ANIM_SPEED * DT;
+        p->roll_frame += ROLL_ANIM_SPEED * LINK_ANIM_RATE * DT;
         p->clip_frame = p->roll_frame;
         // OOT keeps the full speed only while the stick points forward
         // (unk_84B == 0); any other direction slows the roll to 3. The D-pad
@@ -567,6 +808,7 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         p->yaw = step_angle(p->yaw, p->shape_yaw, turn);
         if (p->roll_frame >= ROLL_END_FRAME) {
             p->state = PS_GROUND;
+            p->zmove = ZM_IDLE;
             set_pose(p, POSE_MOVE, -1, 1);
         }
     } else if (down & KEY_B) {
@@ -597,6 +839,8 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         p->clip_frame = 0.0f;
         set_pose(p, POSE_CLIP, LINK_ANIM_ROLL, 1);
         p->parallel = 0;
+    } else if (p->parallel) {
+        update_z_move(p, has_input, yaw_target, held);
     } else if (!has_input) {
         p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
     } else if (p->speed == 0.0f) {
@@ -616,10 +860,12 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
 
     if (p->state == PS_ROLL) {
         // keep the roll's facing
+    } else if (p->parallel && p->zmove == ZM_RUN) {
+        // Player_UpdateShapeYaw with PLAYER_STATE2_5: face the way he runs.
+        p->shape_yaw = step_angle(p->shape_yaw, p->yaw, turn);
     } else if (p->parallel) {
-        p->shape_yaw = p->ztarget == 2
-            ? step_angle(p->shape_yaw, p->parallel_yaw, (int)(LOCK_ON_TURN * ANGLE_STEP_SCALE * DT))
-            : p->parallel_yaw;
+        // Face the locked-on actor, or the Parallel direction.
+        p->shape_yaw = step_angle(p->shape_yaw, p->parallel_yaw, (int)(LOCK_ON_TURN * ANGLE_STEP_SCALE * DT));
     } else {
         p->shape_yaw = step_angle(p->shape_yaw, p->yaw, turn);
     }
@@ -671,21 +917,17 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
     if (p->sword_out && !p->parallel && game_frame(p) && --p->sheathe_timer <= 0)
         p->sword_out = 0;
 
-    // Animation timing.
-    if (p->speed > 0.0f) {
+    // Animation timing (Z-targeting chooses its own in update_z_move).
+    if (p->parallel) {
+        update_z_pose(p);
+    } else if (p->speed > 0.0f) {
         // func_8084029C: phase speed grows with movement speed.
         float rate = PHASE_BASE + PHASE_PER_SPEED * p->speed;
         if (p->speed > WALK_RUN_SPEED && RUN_BLEND_RATE * (p->speed - WALK_RUN_SPEED) >= 1.0f)
             rate = 1.2f + PHASE_PER_SPEED * (p->speed - WALK_RUN_SPEED);
         p->phase += rate * ANGLE_STEP_SCALE * DT;
         while (p->phase >= WALK_ANIM_FRAMES) p->phase -= WALK_ANIM_FRAMES;
-        if (p->parallel) {
-            const int rel = abs_s16((s16)(p->yaw - p->shape_yaw));
-            if (rel <= 0x2000) set_pose(p, POSE_MOVE, -1, 1);
-            else set_pose(p, POSE_PARALLEL, rel >= 0x6000 ? LINK_ANIM_BACK_WALK : LINK_ANIM_SIDE_WALK, 1);
-        } else {
-            set_pose(p, POSE_MOVE, -1, 1);
-        }
+        set_pose(p, POSE_MOVE, -1, 1);
     } else {
         p->idle_frame += DT;
         if (p->idle_frame >= link_model_anim_frames(LINK_ANIM_WAIT)) p->idle_frame = 0.0f;

@@ -76,6 +76,10 @@ DEFAULT_ANIMS = (
     "link_fighter_Lside_jump", "link_fighter_Lside_jump_end",
     "link_fighter_backturn_jump", "link_fighter_backturn_jump_end",
     "link_fighter_Rside_jump", "link_fighter_Rside_jump_end",
+    # Z-targeting movement with the sword sheathed (PLAYER_ANIMTYPE_DEFAULT):
+    # side walk, the side run's left/right pair, and running backwards
+    "link_normal_side_walk_free", "link_normal_side_walkL_free", "link_normal_side_walkR_free",
+    "link_normal_back_run", "link_normal_back_brake", "link_normal_back_brake_end",
 )
 
 # Display groups (LinkBatch.group): the DS draws group 0 always and chooses

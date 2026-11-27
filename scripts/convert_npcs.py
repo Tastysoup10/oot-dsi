@@ -176,15 +176,22 @@ def build_model(root, kind):
     clc.SEGMENT_TEXTURES = {seg: texs[0] for seg, (slot, texs) in kind["faces"].items()}
     clc.FACE_SLOTS = {seg: slot for seg, (slot, texs) in kind["faces"].items()}
     conv = NpcConverter(root, kind)
+    # The RDP's primitive and environment colours are not reset between
+    # limbs: a limb's display list sees what the limbs drawn before it set.
+    # The Kokiri heads rely on this (their hat is an intensity texture times
+    # ENVIRONMENT, which the body's tunic segment 0x08 last set). The limbs
+    # are listed in drawing order (SkelAnime_DrawFlex's depth-first order).
+    carried = {"prim": (255, 255, 255), "env": (255, 255, 255)}
     for limb in limbs:
         if limb["dl"] == "NULL":
             continue
         state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
-                 "prim": (255, 255, 255), "env": (255, 255, 255), "lit": True, "texgen": False,
+                 "prim": carried["prim"], "env": carried["env"], "lit": True, "texgen": False,
                  "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
                  "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0}
         before = len(conv.tris)
         conv.run_dl(limb["dl"], limb["mtx"], state)
+        carried = {"prim": state["prim"], "env": state["env"]}
         limb["tri_count"] = len(conv.tris) - before
     # Face texture sets (eyes: open, half, closed; mouth).
     conv.face_sets = {1: [0, 0, 0], 2: [0]}
