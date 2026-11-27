@@ -44,15 +44,19 @@ This is a general-purpose custom-model import milestone, not an extractor for Ni
 Everything below is native DS code (not emulation), tested on DSi hardware. Game data comes only from your own ROM, converted locally:
 - **Extraction**: ZeldaRET's `make setup VERSION=ntsc-1.2` extracts the ROM to `extracted/ntsc-1.2/` (gitignored).
 - **Converters** in [`scripts/`](scripts/) turn the extraction into C headers. The headers are gitignored and never committed:
-  - `convert_link_child.py`: child Link's skinned model, textures, face, and 30 animations
+  - `convert_link_child.py`: child Link's skinned model, textures, face, and 42 animations
   - `convert_scene.py`: Kokiri Forest's rooms, textures, collision, props and animated water, plus the six pre-rendered buildings you can walk into
+  - `convert_npcs.py`: the Kokiri, Mido and Saria, with their animations and placements
+  - `convert_text.py`: the messages the characters and signs use
   - `convert_music.py`: Kokiri Forest's music, by running the game's sequence data through a reimplementation of its sequence player
 - **The prototype** [`dsi-player-movement/`](dsi-player-movement/) contains:
-  - OOT's player state machine: running, rolling, Z-targeting, the sword, automatic jumps, ledges, ladders and vines
-  - OOT's `Camera_Normal1` camera, with camera collision
+  - OOT's player state machine: running, rolling, the sword, automatic jumps, ledges, ladders and vines
+  - Z-targeting: lock-on with the reticle, target switching, side hops, the backflip, and strafing and back-running
+  - OOT's `Camera_Normal1` camera and the `Camera_KeepOn1` lock-on camera, with camera collision
+  - the townspeople, talking to them, and reading signs, with the game's text box
   - frustum culling, fog, texture scrolling and 60 fps rendering
   - a 16-channel sequenced music player
 
 Its [README](dsi-player-movement/README.md) has the build steps and details. Without the generated headers, the prototype still builds with a placeholder rig and flat terrain, which is what CI builds.
 
-**Next**: the Kokiri, Mido and Saria (animated actors), more music, and loading other areas.
+**Not done yet**: the shield and other items, enemies, Navi, sound effects, more music, and other areas. The prototype README has the [full list](dsi-player-movement/README.md#not-yet-implemented).

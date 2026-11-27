@@ -11,6 +11,8 @@ The controls follow child Link's controls in Ocarina of Time:
 | D-pad | Move relative to the camera (8 directions; the D-pad counts as a full stick tilt, so Link runs) |
 | Y + D-pad | Walk (stands in for a partial stick tilt) |
 | A while moving | Roll |
+| A facing a character or sign | Talk or read (the bottom screen shows "A: Speak" / "A: Check") |
+| A in a text box | Show the rest of the box, then go on; up/down and A pick a choice |
 | A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
 | B | Kokiri Sword slash; press again during the slash for the combo finisher |
 | L (hold) | Z-target. With a character or sign in range, lock onto it: Link faces it, the camera keeps both in view, and a reticle marks it. With nothing in range: the camera stays behind Link, he keeps facing forward, strafes sideways and backpedals |
@@ -57,8 +59,8 @@ This prototype reimplements a small, independent test of those concepts. It does
 1. Extract your NTSC 1.2 ROM with ZeldaRET's `make setup VERSION=ntsc-1.2`, and place the `extracted/ntsc-1.2` folder at the root of this repository (it is gitignored).
 2. From the repository root, run:
    `python scripts/convert_link_child.py --preview link_preview.png`
-   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, 26 textures (about 54 KiB of VRAM, including every eye and mouth) with their texture coordinates and wrap modes, and the `wait`, `walk`, `run`, and `landing_roll` player animations. The preview is a PC render of the posed model, which you can use to check the conversion.
-3. Build as usual. When the header exists, Link replaces the placeholder rig and plays wait/walk/run animations according to your input. Without it, the placeholder is used, so CI builds still work.
+   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, 26 textures (about 54 KiB of VRAM, including every eye and mouth) with their texture coordinates and wrap modes, and the 42 player animations listed in `DEFAULT_ANIMS` (movement, jumps, ledges, ladders and vines, the sword, and the Z-targeting moves). The preview is a PC render of the posed model, which you can use to check the conversion.
+3. Build as usual. When the header exists, Link replaces the placeholder rig and plays the animation for each player state. Without it, the placeholder is used, so CI builds still work.
 
 How it works: Link's mesh is skinned across limbs, so on the N64 a single triangle can use vertices from two limb matrices. The converter replays each display list's vertex buffer to record which of the 18 limb matrices transforms each vertex. On the DS, every limb matrix is built with the hardware matrix stack and stored in slots 12–29, and the mesh restores the right slot before each vertex.
 
@@ -103,7 +105,7 @@ When the header is present:
 - Animated materials: the segments the game fills in at runtime are supplied by the converter and the renderer. Segments `0x08` and `0x09` scroll their textures (the water and waterfalls) with the texture matrix, and `0x0A`/`0x0B` supply the environment colours.
 - The bottom screen shows the hardware polygon and vertex RAM use against the DS limits of 2048 and 6144. Kokiri Forest uses about 850–1550 polygons with Link included.
 
-Not converted yet: the skybox, animated actors (the Kokiri, Mido and Saria), grass and bushes that can be cut, and room loading/unloading. All rooms are always resident. The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
+Not converted yet: the skybox (the characters are in [Optional: townspeople](#optional-townspeople)), grass and bushes that can be cut, and room loading/unloading. All rooms are always resident. The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
 
 ### Buildings
 
@@ -138,6 +140,7 @@ This writes `source/npc_model.h` (gitignored), with four models: a Kokiri boy, a
 - **Models**: each is assembled as the game does it:
   - the body skeleton, and for the Kokiri the head model drawn at the head limb
   - tunic and boot colours supplied through segments 0x08/0x09
+  - the primitive and environment colours carried over from one limb's display list to the next, as the N64's RDP keeps them; this is what tints the Kokiri hats
   - eye (and Saria's mouth) textures swapped per frame for blinking
   - display lists, textures and skinning go through the same code as Link
 - **Animations**: read from the N64 animation format (frame data, per-joint indices and the static-value cutoff) and looped, or held still for the standing poses.
@@ -146,7 +149,9 @@ This writes `source/npc_model.h` (gitignored), with four models: a Kokiri boy, a
 
 Tested on a PC: every character stands on the floor, blocks Link when he walks into it on the same level, and has valid animation data.
 
-Not yet: turning the head and body towards Link, talking, walking routines, the characters inside the houses, and shadows.
+Talking is covered in [Optional: talking and signs](#optional-talking-and-signs).
+
+Not yet: turning the head and body towards Link, walking routines, the characters inside the houses, and shadows.
 
 ## Z-targeting
 
@@ -263,4 +268,12 @@ The GitHub Actions workflow builds this alongside the earlier graphics prototype
 
 A successful CI build confirms compilation only, because CI has no game data: it builds the placeholder rig and flat terrain, without music. Build locally with the generated headers to get Link, Kokiri Forest and the music.
 
-Tested on DSi hardware with the generated headers: the controls, camera and camera collision, Link's model, textures, face and animations, Kokiri Forest with culling, fog, water and props, ledges and ladders, the sword, and the music.
+Tested on DSi hardware with the generated headers: the controls, camera and camera collision, Link's model, textures, face and animations, Kokiri Forest with culling, fog, water and props, the buildings, ledges and ladders, the sword, the townspeople and dialogue, Z-targeting, and the music.
+
+## Not yet implemented
+
+- Player: the shield, the jump attack, items, swimming, taking damage and health
+- Enemies, and the hostile lock-on and battle camera
+- Navi, and the lock-on and other sound effects
+- The skybox, cuttable grass and bushes, and room loading/unloading
+- Areas beyond Kokiri Forest and its buildings, and music other than the Kokiri Forest theme
