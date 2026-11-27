@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: CC0-1.0
+// OOT scene renderer and collision. See scene.h.
+#include <math.h>
+#include <stdlib.h>
+#include "scene.h"
+#include "gxlist.h"
+
+#if __has_include("scene_model.h")
+#include "scene_model.h"
+#define SCENE_PRESENT 1
+#else
+#define SCENE_PRESENT 0
+#endif
+
+#if SCENE_PRESENT
+
+static int texture_names[SCENE_TEXTURE_COUNT];
+static u32 *batch_lists[SCENE_BATCH_COUNT];  // packed geometry commands per batch
+
+static inline u32 pack_normal(int x, int y, int z);
+
+// Pre-build each batch's vertex stream as a packed command list, so drawing
+// it is one DMA transfer instead of thousands of register writes.
+static int build_batch_lists(void)
+{
+    for (int i = 0; i < SCENE_BATCH_COUNT; i++) {
+        const SceneBatch *b = &scene_batches[i];
+        GxList l;
+        if (!gx_list_init(&l, b->count * 6 + 4))
+            return 0;
+        gx_cmd1(&l, GX_BEGIN_VTXS, GL_TRIANGLES);
+        const SceneVertex *v = &scene_vertices[b->first];
+        for (int k = 0; k < b->count; k++, v++) {
+            if (b->texture >= 0)
+                gx_cmd1(&l, GX_TEXCOORD, ((u32)(u16)v->v << 16) | (u16)v->u);
+            if (b->lit)
+                gx_cmd1(&l, GX_NORMAL, pack_normal(v->r, v->g, v->b));
+            else
+                gx_cmd1(&l, GX_COLOR, RGB15(v->r >> 3, v->g >> 3, v->b >> 3));
+            gx_vertex(&l, v->x, v->y, v->z);
+        }
+        batch_lists[i] = gx_list_finish(&l);
+    }
+    return 1;
+}
+
+int scene_available(void) { return 1; }
+const char *scene_name(void) { return SCENE_NAME; }
+int scene_triangle_count(void) { return SCENE_TRI_COUNT; }
+
+int scene_init(void)
+{
+    glGenTextures(SCENE_TEXTURE_COUNT, texture_names);
+    for (int i = 0; i < SCENE_TEXTURE_COUNT; i++) {
+        const SceneTexture *t = &scene_textures[i];
+        glBindTexture(0, texture_names[i]);
+        if (t->format == SCENE_TEX_A5I3) {
+            // 5-bit alpha per texel for soft-edged translucent surfaces.
+            if (!glTexImage2D(0, 0, GL_RGB8_A5, t->width, t->height, 0, TEXGEN_TEXCOORD, t->pixels) ||
+                !glColorTableEXT(0, 0, 8, 0, 0, scene_a5i3_palette))
+                return 0;
+        } else if (!glTexImage2D(0, 0, GL_RGBA, t->width, t->height, 0, TEXGEN_TEXCOORD, t->pixels)) {
+            // GL_RGBA keeps our alpha bit (GL_RGB would force every texel opaque).
+            return 0;
+        }
+    }
+    glBindTexture(0, 0);
+    return build_batch_lists();
+}
+
+void scene_spawn(float *x, float *y, float *z, s16 *yaw)
+{
+    *x = SCENE_SPAWN_X;
+    *y = SCENE_SPAWN_Y;
+    *z = SCENE_SPAWN_Z;
+    *yaw = SCENE_SPAWN_YAW;
+}
+
+static inline rgb to_rgb15(const u8 c[3]) { return RGB15(c[0] >> 3, c[1] >> 3, c[2] >> 3); }
+
+rgb scene_sky_color(void) { return to_rgb15(scene_fog_color); }
+
+void scene_ambient(u8 *r, u8 *g, u8 *b)
+{
+    *r = scene_ambient_color[0];
+    *g = scene_ambient_color[1];
+    *b = scene_ambient_color[2];
+}
+
+// OOT light directions point towards the light; DS light vectors point the
+// way the light travels. s8 (127 = 1.0) to v10 (512 = 1.0).
+static inline v10 light_component(s8 d) { return (v10)(-d * 4); }
+
+void scene_apply_lights(void)
+{
+    glLight(0, to_rgb15(scene_light1_color), light_component(scene_light1_dir[0]),
+            light_component(scene_light1_dir[1]), light_component(scene_light1_dir[2]));
+    glLight(1, to_rgb15(scene_light2_color), light_component(scene_light2_dir[0]),
+            light_component(scene_light2_dir[1]), light_component(scene_light2_dir[2]));
+}
+
+static inline u32 pack_normal(int x, int y, int z)
+{
+    return (u32)((x * 4) & 0x3FF) | ((u32)((y * 4) & 0x3FF) << 10) |
+           ((u32)((z * 4) & 0x3FF) << 20);
+}
+
+static void draw_batch(const SceneBatch *b)
+{
+    u32 fmt = POLY_RENDER_FAR_POLYS;
+    fmt |= b->cull == SCENE_CULL_BACK ? POLY_CULL_BACK
+         : b->cull == SCENE_CULL_FRONT ? POLY_CULL_FRONT : POLY_CULL_NONE;
+    if (b->kind == SCENE_KIND_TRANSLUCENT || b->kind == SCENE_KIND_DECAL)
+        fmt |= POLY_ALPHA(b->alpha) | POLY_ID(1);
+    else
+        fmt |= POLY_ALPHA(31);
+    if (b->kind == SCENE_KIND_DECAL)
+        fmt |= POLY_DEPTH_TEST_EQUAL; // drawn onto the surface below, as N64 decal Z mode
+    if (b->lit) {
+        fmt |= POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1;
+        glMaterialf(GL_DIFFUSE, RGB15(b->r >> 3, b->g >> 3, b->b >> 3));
+        glMaterialf(GL_AMBIENT, RGB15((b->r * scene_ambient_color[0]) >> 11,
+                                      (b->g * scene_ambient_color[1]) >> 11,
+                                      (b->b * scene_ambient_color[2]) >> 11));
+    }
+    glPolyFmt(fmt);
+
+    const int textured = b->texture >= 0;
+    if (textured) {
+        glBindTexture(0, texture_names[b->texture]);
+        glTexParameter(0, TEXGEN_TEXCOORD | b->tex_flags);
+    } else {
+        glBindTexture(0, 0);
+    }
+
+    glCallList(batch_lists[b - scene_batches]);
+}
+
+// View-frustum culling of clusters. The DS hardware already discards
+// triangles that are off screen or facing away before they reach polygon RAM,
+// but it still has to receive and transform them first; testing one bounding
+// sphere per cluster on the CPU avoids sending whole groups that cannot be seen.
+#define FAR_DISTANCE 5800.0f       // the scene's zFar (matches the projection)
+#define TAN_HALF_VFOV 0.57735f     // gluPerspective(60, 256/192, ...)
+#define TAN_HALF_HFOV 0.76980f     // TAN_HALF_VFOV * 256 / 192
+#define INV_NORM_V    0.86603f     // 1 / sqrt(1 + TAN_HALF_VFOV^2)
+#define INV_NORM_H    0.79235f     // 1 / sqrt(1 + TAN_HALF_HFOV^2)
+
+typedef struct {
+    float ex, ey, ez;              // eye
+    float fx, fy, fz;              // forward
+    float rx, rz;                  // right (horizontal)
+    float ux, uy, uz;              // up
+} Frustum;
+
+static void make_frustum(Frustum *f, float ex, float ey, float ez, float fx, float fy, float fz)
+{
+    f->ex = ex; f->ey = ey; f->ez = ez;
+    f->fx = fx; f->fy = fy; f->fz = fz;
+    // right = forward x world-up, up = right x forward
+    float rl = sqrtf(fx * fx + fz * fz);
+    if (rl < 0.0001f) rl = 0.0001f;
+    f->rx = -fz / rl;
+    f->rz = fx / rl;
+    f->ux = -f->rz * fy;
+    f->uy = f->rz * fx - f->rx * fz;
+    f->uz = f->rx * fy;
+}
+
+static int sphere_visible(const Frustum *f, float cx, float cy, float cz, float r)
+{
+    const float dx = cx - f->ex, dy = cy - f->ey, dz = cz - f->ez;
+    const float z = dx * f->fx + dy * f->fy + dz * f->fz;   // depth along the view
+    if (z < -r || z - r > FAR_DISTANCE)
+        return 0;
+    const float x = dx * f->rx + dz * f->rz;                // right of the view axis
+    if ((fabsf(x) - z * TAN_HALF_HFOV) * INV_NORM_H > r)
+        return 0;
+    const float y = dx * f->ux + dy * f->uy + dz * f->uz;   // above the view axis
+    if ((fabsf(y) - z * TAN_HALF_VFOV) * INV_NORM_V > r)
+        return 0;
+    return 1;
+}
+
+int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float world_to_ds)
+{
+    static u8 visible[SCENE_CHUNK_COUNT];
+    Frustum frustum;
+    make_frustum(&frustum, ex, ey, ez, fx, fy, fz);
+    int sent = 0;
+    for (int i = 0; i < SCENE_CHUNK_COUNT; i++) {
+        const SceneChunk *c = &scene_chunks[i];
+        visible[i] = sphere_visible(&frustum, c->x, c->y, c->z, c->radius);
+    }
+
+    glPushMatrix();
+    // Vertices are raw world units sent as v16 (4096 = 1.0), so scale by
+    // 4096 * world_to_ds to land in DS units.
+    const int s = (int)(world_to_ds * 4096.0f * 4096.0f);
+    glScalef32(s, s, s);
+
+    // Opaque and cut-out geometry first, then translucent and decals.
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < SCENE_CHUNK_COUNT; i++) {
+            if (!visible[i]) continue;
+            const SceneChunk *c = &scene_chunks[i];
+            for (int k = 0; k < c->batch_count; k++) {
+                const SceneBatch *b = &scene_batches[c->first_batch + k];
+                const int late = b->kind == SCENE_KIND_TRANSLUCENT || b->kind == SCENE_KIND_DECAL;
+                if (late == pass) {
+                    draw_batch(b);
+                    sent += b->count / 3;
+                }
+            }
+        }
+    }
+    glBindTexture(0, 0);
+    glPopMatrix(1);
+    return sent;
+}
+
+// ---- Collision ----------------------------------------------------------------
+
+#define NORMAL_ONE 32767
+#define FLOOR_NY   16384   // normal.y > 0.5: floor
+#define CEILING_NY -26214  // normal.y < -0.8: ceiling
+
+static int cell_index(int x, int z)
+{
+    const int gx = (x - SCENE_GRID_MIN_X) >> SCENE_GRID_SHIFT;
+    const int gz = (z - SCENE_GRID_MIN_Z) >> SCENE_GRID_SHIFT;
+    if (gx < 0 || gz < 0 || gx >= SCENE_GRID_W || gz >= SCENE_GRID_H)
+        return -1;
+    return gz * SCENE_GRID_W + gx;
+}
+
+static inline s64 edge(int ax, int az, int bx, int bz, int px, int pz)
+{
+    return (s64)(bx - ax) * (pz - az) - (s64)(bz - az) * (px - ax);
+}
+
+static int inside_xz(const SceneColPoly *p, int x, int z)
+{
+    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+    const s64 e0 = edge(a[0], a[2], b[0], b[2], x, z);
+    const s64 e1 = edge(b[0], b[2], c[0], c[2], x, z);
+    const s64 e2 = edge(c[0], c[2], a[0], a[2], x, z);
+    return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+}
+
+int scene_floor_height(float fx, float fz, float y_top, float *floor_y)
+{
+    const int x = (int)fx, z = (int)fz;
+    const int cell = cell_index(x, z);
+    if (cell < 0) return 0;
+    int found = 0;
+    float best = -1.0e9f;
+    for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
+        const SceneColPoly *p = &scene_col_polys[scene_grid_polys[k]];
+        if (p->ny <= FLOOR_NY || !inside_xz(p, x, z))
+            continue;
+        // n . p + dist = 0  =>  y = -(nx x + nz z + dist) / ny
+        const float y = -((float)p->nx * fx + (float)p->nz * fz + (float)p->dist * NORMAL_ONE) / p->ny;
+        if (y <= y_top && y > best) {
+            best = y;
+            found = 1;
+        }
+    }
+    if (found) *floor_y = best;
+    return found;
+}
+
+// Is the point (already on the wall's plane) within the triangle? Project onto
+// the plane perpendicular to the normal's largest horizontal axis.
+static int inside_wall(const SceneColPoly *p, float x, float y, float z)
+{
+    const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+    const int use_z = abs(p->nx) > abs(p->nz); // drop x, test in (z, y)
+    const float pu = use_z ? z : x;
+    const float au = use_z ? a[2] : a[0], bu = use_z ? b[2] : b[0], cu = use_z ? c[2] : c[0];
+    const float e0 = (bu - au) * (y - a[1]) - (b[1] - a[1]) * (pu - au);
+    const float e1 = (cu - bu) * (y - b[1]) - (c[1] - b[1]) * (pu - bu);
+    const float e2 = (au - cu) * (y - c[1]) - (a[1] - c[1]) * (pu - cu);
+    return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+}
+
+void scene_push_walls(float *px, float *pz, float y, float radius)
+{
+    // Gather the polygons of every grid cell the cylinder touches.
+    u16 seen[256];
+    int nseen = 0;
+    for (int dz = -1; dz <= 1; dz += 2) {
+        for (int dx = -1; dx <= 1; dx += 2) {
+            const int cell = cell_index((int)(*px + dx * radius), (int)(*pz + dz * radius));
+            if (cell < 0) continue;
+            for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
+                const u16 idx = scene_grid_polys[k];
+                int dup = 0;
+                for (int s = 0; s < nseen; s++)
+                    if (seen[s] == idx) { dup = 1; break; }
+                if (dup || nseen >= 256) continue;
+                seen[nseen++] = idx;
+
+                const SceneColPoly *p = &scene_col_polys[idx];
+                if (p->ny > FLOOR_NY || p->ny < CEILING_NY)
+                    continue; // not a wall
+                const float nx = p->nx / (float)NORMAL_ONE, ny = p->ny / (float)NORMAL_ONE;
+                const float nz = p->nz / (float)NORMAL_ONE;
+                const float d = nx * *px + ny * y + nz * *pz + p->dist;
+                if (d < 0.0f || d >= radius)
+                    continue; // behind the wall, or not touching it
+                if (!inside_wall(p, *px - nx * d, y - ny * d, *pz - nz * d))
+                    continue;
+                const float hl = sqrtf(nx * nx + nz * nz);
+                if (hl < 0.01f) continue;
+                *px += nx / hl * (radius - d);
+                *pz += nz / hl * (radius - d);
+            }
+        }
+    }
+}
+
+#else  // no generated scene
+
+int scene_available(void) { return 0; }
+const char *scene_name(void) { return ""; }
+int scene_triangle_count(void) { return 0; }
+int scene_init(void) { return 1; }
+void scene_spawn(float *x, float *y, float *z, s16 *yaw) { *x = *y = *z = 0.0f; *yaw = 0; }
+void scene_apply_lights(void) {}
+rgb scene_sky_color(void) { return RGB15(4, 6, 12); }
+void scene_ambient(u8 *r, u8 *g, u8 *b) { *r = *g = *b = 128; }
+int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float w)
+{
+    (void)ex; (void)ey; (void)ez; (void)fx; (void)fy; (void)fz; (void)w;
+    return 0;
+}
+int scene_floor_height(float x, float z, float y_top, float *floor_y)
+{
+    (void)x; (void)z; (void)y_top; (void)floor_y;
+    return 0;
+}
+void scene_push_walls(float *x, float *z, float y, float radius)
+{
+    (void)x; (void)z; (void)y; (void)radius;
+}
+
+#endif

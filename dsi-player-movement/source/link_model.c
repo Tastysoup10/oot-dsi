@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: CC0-1.0
 // Skinned, animated child Link renderer. See link_model.h.
+#include <stdlib.h>
 #include "link_model.h"
+#include "gxlist.h"
 
 #if __has_include("link_child_model.h")
 #include "link_child_model.h"
@@ -8,6 +10,39 @@
 #else
 #define LINK_MODEL_PRESENT 0
 #endif
+
+static u8 ambient_r = 128, ambient_g = 128, ambient_b = 128;
+
+void link_model_set_ambient(u8 r, u8 g, u8 b)
+{
+    ambient_r = r;
+    ambient_g = g;
+    ambient_b = b;
+}
+
+int link_blink_update(LinkBlink *blink)
+{
+    enum { INTERVAL_BASE = 20, INTERVAL_RANGE = 80, DURATION = 6 };
+    // DECR(timer) == 0: reset to Rand_S16Offset(base, range).
+    if (blink->timer == 0 || --blink->timer == 0)
+        blink->timer = INTERVAL_BASE + (rand() % INTERVAL_RANGE);
+    if (blink->timer - DURATION > 0)
+        return 0;                       // eyes open
+    if (blink->timer - DURATION > -2 || blink->timer < 2)
+        return 1;                       // half closed (2 frames each way)
+    return 2;                           // closed
+}
+
+void link_model_face(const s16 pose[LINK_ANIM_STRIDE], int blink_face, int *eyes, int *mouth)
+{
+    // Player_DrawImpl: jointTable[22].x holds (mouth + 1) << 4 | (eyes + 1).
+    const int face = pose[LINK_ANIM_STRIDE - 1];
+    *eyes = (face & 0xF) - 1;
+    *mouth = ((face >> 4) & 0xF) - 1;
+    // sPlayerFaces[0..2]: open/half/closed eyes, closed mouth.
+    if (*eyes < 0 || *eyes > 7) *eyes = blink_face;
+    if (*mouth < 0 || *mouth > 3) *mouth = 0;
+}
 
 void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_STRIDE])
 {
@@ -27,6 +62,41 @@ _Static_assert(LINK_CHILD_ANIM_COUNT == LINK_ANIM_COUNT, "regenerate link_child_
 _Static_assert(LINK_MTX_SLOT_BASE + LINK_CHILD_MTX_COUNT <= 31, "matrix stack has 31 slots");
 
 static int texture_names[LINK_CHILD_TEXTURE_COUNT];
+static u32 *batch_lists[LINK_CHILD_BATCH_COUNT];  // packed geometry commands per batch
+
+static inline u32 pack_normal(int x, int y, int z);
+
+// Pre-build each batch's vertex stream, including the per-vertex matrix
+// restores that skin the mesh across limbs, as a packed command list.
+static int build_batch_lists(void)
+{
+    for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
+        const LinkBatch *batch = &link_child_batches[b];
+        GxList l;
+        if (!gx_list_init(&l, batch->count * 7 + 4))
+            return 0;
+        gx_cmd1(&l, GX_BEGIN_VTXS, GL_TRIANGLES);
+        int current = -1;
+        const LinkVertex *v = &link_child_vertices[batch->first];
+        for (int i = 0; i < batch->count; i++, v++) {
+            // Matrix commands are allowed between vertices; this is what
+            // lets one triangle span two limbs, as on the N64.
+            if (v->mtx != current) {
+                current = v->mtx;
+                gx_cmd1(&l, GX_MTX_RESTORE, LINK_MTX_SLOT_BASE + current);
+            }
+            if (batch->texture >= 0)
+                gx_cmd1(&l, GX_TEXCOORD, ((u32)(u16)v->v << 16) | (u16)v->u);
+            if (batch->lit)
+                gx_cmd1(&l, GX_NORMAL, pack_normal(v->a, v->b, v->c));
+            else
+                gx_cmd1(&l, GX_COLOR, RGB15(v->a >> 3, v->b >> 3, v->c >> 3));
+            gx_vertex(&l, v->x, v->y, v->z);
+        }
+        batch_lists[b] = gx_list_finish(&l);
+    }
+    return 1;
+}
 
 int link_model_available(void) { return 1; }
 int link_model_triangle_count(void) { return LINK_CHILD_TRI_COUNT; }
@@ -42,11 +112,11 @@ int link_model_init(void)
     for (int i = 0; i < LINK_CHILD_TEXTURE_COUNT; i++) {
         const LinkTexture *t = &link_child_textures[i];
         glBindTexture(0, texture_names[i]);
-        if (!glTexImage2D(0, 0, GL_RGB, t->width, t->height, 0, TEXGEN_TEXCOORD, t->pixels))
+        if (!glTexImage2D(0, 0, GL_RGBA, t->width, t->height, 0, TEXGEN_TEXCOORD, t->pixels))
             return 0;
     }
     glBindTexture(0, 0);
-    return 1;
+    return build_batch_lists();
 }
 
 int link_model_anim_frames(int anim)
@@ -114,7 +184,7 @@ static inline u32 pack_normal(int x, int y, int z)
            ((u32)((z * 4) & 0x3FF) << 20);
 }
 
-void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth)
 {
     glPushMatrix();
     build_limb_matrices(0, pose);
@@ -126,38 +196,24 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
         if (textured) {
             // The DS multiplies the texel by the lit vertex colour, matching
             // the N64 combiner's TEXEL0 * SHADE * PRIMITIVE/ENVIRONMENT.
-            glBindTexture(0, texture_names[batch->texture]);
+            int tex = batch->texture;
+            if (batch->face_slot == 1) tex = link_child_eye_textures[eyes & 7];
+            else if (batch->face_slot == 2) tex = link_child_mouth_textures[mouth & 3];
+            glBindTexture(0, texture_names[tex]);
             glTexParameter(0, TEXGEN_TEXCOORD | batch->tex_flags);
         } else {
             glBindTexture(0, 0);
         }
         if (batch->lit) {
-            glMaterialf(GL_AMBIENT, RGB15(batch->r >> 4, batch->g >> 4, batch->b >> 4));
+            glMaterialf(GL_AMBIENT, RGB15((batch->r * ambient_r) >> 11, (batch->g * ambient_g) >> 11,
+                                          (batch->b * ambient_b) >> 11));
             glMaterialf(GL_DIFFUSE, diffuse);
-            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1);
         } else {
             glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
         }
 
-        int current = -1;
-        const LinkVertex *v = &link_child_vertices[batch->first];
-        glBegin(GL_TRIANGLES);
-        for (int i = 0; i < batch->count; i++, v++) {
-            // Matrix commands are allowed between vertices; this is what
-            // lets one triangle span two limbs, as on the N64.
-            if (v->mtx != current) {
-                current = v->mtx;
-                glRestoreMatrix(LINK_MTX_SLOT_BASE + current);
-            }
-            if (textured)
-                glTexCoord2t16(v->u, v->v);
-            if (batch->lit)
-                glNormal(pack_normal(v->a, v->b, v->c));
-            else
-                glColor3b(v->a, v->b, v->c);
-            glVertex3v16(v->x, v->y, v->z);
-        }
-        glEnd();
+        glCallList(batch_lists[b]);
     }
 
     glBindTexture(0, 0);
@@ -175,6 +231,9 @@ void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
     (void)anim; (void)frame_fx;
     for (int i = 0; i < LINK_ANIM_STRIDE; i++) pose[i] = 0;
 }
-void link_model_draw(const s16 pose[LINK_ANIM_STRIDE]) { (void)pose; }
+void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth)
+{
+    (void)pose; (void)eyes; (void)mouth;
+}
 
 #endif

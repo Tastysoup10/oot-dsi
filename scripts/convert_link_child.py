@@ -37,8 +37,14 @@ LIMB_DONE = 255
 VTX_BUFFER = 32
 MTX_SEGMENT = 0x0D000000
 MTX_SIZE = 0x40
-# Player sets these segments at runtime; use the default face.
-SEGMENT_TEXTURES = {0x08: "gLinkChildEyesOpenTex", 0x09: "gLinkChildMouthClosedTex"}
+# Player sets segments 0x08 (eyes) and 0x09 (mouth) at runtime from the face
+# index (Player_DrawImpl). These are the child textures in sEyeTextures and
+# sMouthTextures order; the converter exports all of them so the DS can swap.
+EYE_TEXTURES = ["gLinkChildEyes%sTex" % n for n in
+                ("Open", "Half", "Closed", "Right", "Left", "Wide", "Down", "Wincing")]
+MOUTH_TEXTURES = ["gLinkChildMouth%sTex" % n for n in ("Closed", "Half", "Open", "Smile")]
+SEGMENT_TEXTURES = {0x08: EYE_TEXTURES[0], 0x09: MOUTH_TEXTURES[0]}
+FACE_SLOTS = {0x08: 1, 0x09: 2}  # LinkBatch.face_slot: 1 = eyes, 2 = mouth
 # z_player.c sets the environment colour to the tunic colour (Kokiri green).
 DEFAULT_ENV = (30, 105, 27)
 
@@ -272,10 +278,11 @@ class Converter:
                 texel = (1.0, 1.0, 1.0)
                 desc = "untextured"
         rgb = evaluate_combiner(state["combine"], texel, state["prim"], state["env"])
-        key = (tex, flags, tuple(round(c, 4) for c in rgb), state["lit"])
+        slot = state["face_slot"] if tex is not None else 0
+        key = (tex, flags, tuple(round(c, 4) for c in rgb), state["lit"], slot)
         if key not in self.materials:
             self.materials[key] = len(self.material_info)
-            self.material_info.append((rgb, state["lit"], -1 if tex is None else tex, flags, desc))
+            self.material_info.append((rgb, state["lit"], -1 if tex is None else tex, flags, desc, slot))
         return self.materials[key], tex
 
     # -- display lists -----------------------------------------------------
@@ -326,6 +333,9 @@ class Converter:
                     if seg not in SEGMENT_TEXTURES:
                         self.warnings.add("%s: unknown texture segment %s" % (name, src))
                     src = SEGMENT_TEXTURES.get(seg, src)
+                    state["face_slot"] = FACE_SLOTS.get(seg, 0)
+                else:
+                    state["face_slot"] = 0
                 state["tex"] = src
                 # (timg, fmt, [siz,] w, h, pal, cms, cmt, masks, maskt, shifts, shiftt)
                 rest = args[6:] if macro == "gsDPLoadTextureBlock" else args[5:]
@@ -441,7 +451,7 @@ def build(root, lod):
         state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
                  "prim": (255, 255, 255), "env": DEFAULT_ENV, "lit": True, "texgen": False,
                  "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
-                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None}
+                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0}
         before = len(conv.tris)
         conv.run_dl(dl, limb["mtx"], state)
         limb["tri_count"] = len(conv.tris) - before
@@ -449,6 +459,15 @@ def build(root, lod):
         for v in verts:
             if not 0 <= v["mtx"] < dl_count:
                 raise SystemExit("vertex matrix %d out of range" % v["mtx"])
+    # Every face texture must exist and share the default's size, so the
+    # texture coordinates fit whichever one is bound.
+    conv.eye_textures = [conv.texture(n) for n in EYE_TEXTURES]
+    conv.mouth_textures = [conv.texture(n) for n in MOUTH_TEXTURES]
+    for group in (conv.eye_textures, conv.mouth_textures):
+        if None in group:
+            raise SystemExit("face texture missing")
+        if len({(conv.texture_data[i]["w"], conv.texture_data[i]["h"]) for i in group}) != 1:
+            raise SystemExit("face textures differ in size")
     return limbs, conv, dl_count
 
 
@@ -493,7 +512,7 @@ def write_header(path, limbs, conv, dl_count, lod, version, anims):
     first = 0
     for mat in sorted(batches):
         tris = batches[mat]
-        rgb, lit, tex, flags, desc = conv.material_info[mat]
+        rgb, lit, tex, flags, desc, slot = conv.material_info[mat]
         for verts in tris:
             for v in verts:
                 a, b, c = v["nrm"]
@@ -503,9 +522,9 @@ def write_header(path, limbs, conv, dl_count, lod, version, anims):
                 vtx_lines.append("    {%d, %d, %d, %d, %d, %d, %d, %d, %d}," % (
                     v["pos"][0], v["pos"][1], v["pos"][2], a, b, c, u, t, v["mtx"]))
         count = len(tris) * 3
-        batch_lines.append("    {%3d, %3d, %3d, %d, %2d, 0x%05X, %5d, %5d}, // %s" % (
+        batch_lines.append("    {%3d, %3d, %3d, %d, %2d, %d, 0x%05X, %5d, %5d}, // %s" % (
             round(rgb[0] * 255), round(rgb[1] * 255), round(rgb[2] * 255),
-            1 if lit else 0, tex, flags, first, count, desc))
+            1 if lit else 0, tex, slot, flags, first, count, desc))
         first += count
     limb_lines = []
     for i, l in enumerate(limbs):
@@ -559,9 +578,14 @@ static const LinkTexture link_child_textures[LINK_CHILD_TEXTURE_COUNT] = {
 };
 
 static const LinkBatch link_child_batches[LINK_CHILD_BATCH_COUNT] = {
-    // r, g, b, lit, texture (-1 = none), DS wrap/flip bits, first vertex, vertex count
+    // r, g, b, lit, texture (-1 = none), face slot (1 eyes, 2 mouth), DS wrap/flip bits,
+    // first vertex, vertex count
 %s
 };
+
+// Face textures in sEyeTextures / sMouthTextures order (indices into link_child_textures).
+static const s8 link_child_eye_textures[8] = { %s };
+static const s8 link_child_mouth_textures[4] = { %s };
 
 // Player animations (link_animetion): LINK_ANIM_STRIDE s16 per frame.
 #define LINK_CHILD_ANIM_COUNT %d
@@ -570,7 +594,8 @@ static const LinkBatch link_child_batches[LINK_CHILD_BATCH_COUNT] = {
 #endif
 """ % (version, lod, len(limbs), dl_count, total, len(batch_lines), len(conv.texture_data),
        "\n".join(limb_lines), "\n".join(vtx_lines), "\n\n".join(tex_text), "\n".join(tex_table),
-       "\n".join(batch_lines), len(anims), "\n".join(anim_text), anim_table)
+       "\n".join(batch_lines), ", ".join(map(str, conv.eye_textures)),
+       ", ".join(map(str, conv.mouth_textures)), len(anims), "\n".join(anim_text), anim_table)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
 
@@ -670,7 +695,7 @@ def write_preview(path, limbs, conv, anims, textured=True):
         cs, sn = math.cos(yaw), math.sin(yaw)
         xs = [p[0] * cs + p[2] * sn for _, ps, _ in tris for p in ps]
         cx = (max(xs) + min(xs)) / 2
-        for (rgb, lit, tex, flags, desc), pts, uvs in tris:
+        for (rgb, lit, tex, flags, desc, slot), pts, uvs in tris:
             # rotate about Y; the camera looks down -Z at a model facing +Z.
             q = [(p[0] * cs + p[2] * sn - cx, p[1], -p[0] * sn + p[2] * cs) for p in pts]
             ux, uy, uz = (q[1][i] - q[0][i] for i in range(3))

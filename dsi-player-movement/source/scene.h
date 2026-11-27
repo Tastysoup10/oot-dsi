@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: CC0-1.0
+// OOT scene renderer and collision for the DSi player prototype.
+//
+// The scene data is NOT part of this repository. It is generated locally from
+// the user's own ROM extraction by scripts/convert_scene.py into
+// source/scene_model.h (gitignored). Without that file the prototype builds
+// and uses its flat test terrain instead.
+#ifndef OOT_DSI_SCENE_H
+#define OOT_DSI_SCENE_H
+
+#include <nds.h>
+
+enum { SCENE_TEX_DIRECT, SCENE_TEX_A5I3 };
+
+typedef struct {
+    const void *pixels; // SCENE_TEX_DIRECT: u16 A1BGR5; SCENE_TEX_A5I3: u8 alpha<<3 | grey index
+    u16 width, height;
+    u8 format;
+} SceneTexture;
+
+typedef struct {
+    s16 x, y, z;        // world units
+    s16 u, v;           // t16 texels
+    s16 r, g, b;        // vertex colour (unlit) or s8 normal (lit)
+} SceneVertex;
+
+enum { SCENE_KIND_OPAQUE, SCENE_KIND_CUTOUT, SCENE_KIND_TRANSLUCENT, SCENE_KIND_DECAL };
+enum { SCENE_CULL_NONE, SCENE_CULL_BACK, SCENE_CULL_FRONT };
+
+typedef struct {
+    s16 texture;        // -1 = untextured
+    u32 tex_flags;      // GL_TEXTURE_WRAP/FLIP bits
+    u8 kind, cull, lit, alpha;
+    u8 r, g, b;         // material colour for lit batches
+    u16 first, count;   // vertex range
+} SceneBatch;
+
+typedef struct {
+    s16 x, y, z, radius; // bounding sphere, world units
+    u16 first_batch, batch_count;
+    u8 room;
+} SceneChunk;
+
+typedef struct {
+    u16 v[3];
+    s16 nx, ny, nz;     // unit normal * 32767
+    s16 dist;           // plane: n . p + dist = 0
+} SceneColPoly;
+
+// Returns 1 when the generated scene header was present at build time.
+int scene_available(void);
+const char *scene_name(void);
+int scene_triangle_count(void);
+
+// Upload textures (needs texture VRAM and a texture palette bank, e.g.
+// vramSetBankE(VRAM_E_TEX_PALETTE), mapped and GL_TEXTURE_2D enabled).
+int scene_init(void);
+
+// Spawn point (world units, binary-angle yaw).
+void scene_spawn(float *x, float *y, float *z, s16 *yaw);
+
+// Sky colour and lights 0/1 from the scene's daytime light settings. Call
+// after loading the camera matrix so light directions are in world space.
+void scene_apply_lights(void);
+rgb scene_sky_color(void);
+void scene_ambient(u8 *r, u8 *g, u8 *b);
+
+// Draw the clusters whose bounding spheres intersect the view frustum. eye
+// and the normalised look direction (forward) are in world units; the
+// modelview matrix must map world units * world_to_ds into DS units.
+// Returns the number of triangles sent to the geometry engine.
+int scene_draw(float eye_x, float eye_y, float eye_z, float fwd_x, float fwd_y, float fwd_z,
+                float world_to_ds);
+
+// Highest floor at (x, z) whose height is <= y_top. Returns 0 if none.
+int scene_floor_height(float x, float z, float y_top, float *floor_y);
+
+// Push a vertical cylinder (centre x/z, checked at height y) out of walls.
+void scene_push_walls(float *x, float *z, float y, float radius);
+
+#endif
