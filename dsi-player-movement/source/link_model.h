@@ -26,13 +26,21 @@ typedef struct {
 typedef struct {
     s16 x, y, z;        // position in the limb's space
     s16 a, b, c;        // normal (lit batches) or RGB colour (unlit)
+    s16 u, v;           // texture coordinates, t16 (texels * 16)
     s16 mtx;            // matrix slot this vertex is transformed by
 } LinkVertex;
 
 typedef struct {
-    u8 r, g, b, lit;
+    u8 r, g, b, lit;    // colour multiplied with the texture (or used alone)
+    s16 texture;        // index into the texture table, -1 = untextured
+    u32 tex_flags;      // GL_TEXTURE_WRAP_S/T and GL_TEXTURE_FLIP_S/T bits
     u16 first, count;   // range in the vertex array
 } LinkBatch;
+
+typedef struct {
+    const u16 *pixels;  // direct colour, bit 15 = opaque, BGR555
+    u16 width, height;
+} LinkTexture;
 
 typedef struct {
     const s16 *data;
@@ -41,6 +49,11 @@ typedef struct {
 
 // Returns 1 when the generated model header was present at build time.
 int link_model_available(void);
+
+// Upload Link's textures. Call once after glInit(), with a VRAM bank mapped
+// for textures (e.g. vramSetBankA(VRAM_A_TEXTURE)) and GL_TEXTURE_2D enabled.
+// Returns 0 if texture memory ran out.
+int link_model_init(void);
 int link_model_triangle_count(void);
 int link_model_anim_frames(int anim);
 

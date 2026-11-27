@@ -382,6 +382,10 @@ int main(void)
     videoSetMode(MODE_0_3D);
     glInit();
     glEnable(GL_ANTIALIAS);
+    // Link's textures live in VRAM bank A (128 KiB; the model needs ~19 KiB).
+    vramSetBankA(VRAM_A_TEXTURE);
+    glEnable(GL_TEXTURE_2D);
+    const int textures_ok = link_model_init();
     glClearColor(4, 6, 12, 31);
     glClearPolyID(63);
     glClearDepth(0x7FFF);
@@ -421,8 +425,9 @@ int main(void)
         printf("Speed: %.2f\n", player.speed);
         printf("Facing: %d deg\n\n", (int)((u16)player.shape_yaw * 360 / 65536));
         if (use_link)
-            printf("Model: child Link, %d tris\nState: %s",
+            printf("Model: child Link, %d tris\n%sState: %s",
                    link_model_triangle_count(),
+                   textures_ok ? "" : "TEXTURE UPLOAD FAILED\n",
                    player.state == STATE_ROLL ? "roll" : player.speed == 0.0f ? "wait"
                    : player.speed > WALK_RUN_SPEED ? "run" : "walk");
         else

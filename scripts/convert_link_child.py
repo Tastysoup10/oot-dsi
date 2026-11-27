@@ -8,8 +8,11 @@ dsi-player-movement prototype:
   * the 21-limb skeleton (joint positions, child/sibling links),
   * every triangle of the 18 limbs' display lists, with the limb matrix each
     vertex was loaded under (Link's mesh is skinned across limbs),
-  * one flat colour per material, approximated from the texture's average
-    texel and the N64 colour-combiner inputs.
+  * textures as DS direct-colour (A1BGR5) images, texture coordinates, and
+    wrap/mirror modes,
+  * per-material colours from the N64 colour combiner (primitive and
+    environment colours), which the DS multiplies with the texture,
+  * the wait, walk, run and roll player animations.
 
 The generated header contains Nintendo's model data. It is gitignored and
 must never be committed. This script itself contains no game data.
@@ -39,6 +42,16 @@ SEGMENT_TEXTURES = {0x08: "gLinkChildEyesOpenTex", 0x09: "gLinkChildMouthClosedT
 # z_player.c sets the environment colour to the tunic colour (Kokiri green).
 DEFAULT_ENV = (30, 105, 27)
 
+# DS TEXIMAGE_PARAM bits (libnds GL_TEXTURE_PARAM_ENUM).
+DS_WRAP_S, DS_WRAP_T, DS_FLIP_S, DS_FLIP_T = 1 << 16, 1 << 17, 1 << 18, 1 << 19
+
+ANIM_DIR = "assets/misc/link_animetion"
+ANIM_STRIDE = 22 * 3 + 1  # root translation + 21 limb rotations + face index
+DEFAULT_ANIMS = ("wait", "walk", "run", "landing_roll")
+# Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
+# scales the root translation by 0.64 so his feet reach the ground.
+CHILD_ROOT_SCALE = 0.64
+
 NUM = r"(-?(?:0x[0-9A-Fa-f]+|\d+))"
 
 
@@ -59,8 +72,7 @@ def read_inc(path):
 def parse_vtx(text):
     out = []
     for m in re.finditer(r"VTX\(\s*" + r",\s*".join([NUM] * 9) + r"\s*\)", text):
-        x, y, z, s, t, a, b, c, alpha = (num(g) for g in m.groups())
-        out.append((x, y, z, s, t, a, b, c, alpha))
+        out.append(tuple(num(g) for g in m.groups()))
     if not out:
         raise SystemExit("no VTX entries parsed")
     return out
@@ -82,26 +94,23 @@ def parse_limb(text):
     }
 
 
-def split_args(s):
-    return [a.strip() for a in s.split(",")]
-
-
 def parse_dl(text):
     """Return a list of (macro, [args]) for each command in a display list."""
     cmds = []
     for m in re.finditer(r"(gs\w+)\(([^;]*?)\)\s*,\s*$", text, re.M):
-        cmds.append((m.group(1), split_args(" ".join(m.group(2).split()))))
+        cmds.append((m.group(1), [a.strip() for a in " ".join(m.group(2).split()).split(",")]))
     return cmds
 
 
 # --------------------------------------------------------------------------
-# PNG decoding (8-bit greyscale/RGB/palette/RGBA, non-interlaced)
+# PNG decoding (8-bit greyscale/RGB/palette/grey+alpha/RGBA, non-interlaced)
 # --------------------------------------------------------------------------
 
-def png_average(path):
+def png_decode(path):
+    """Return (width, height, [(r, g, b, a), ...]) in row-major order."""
     data = path.read_bytes()
     pos, idat, plte, trns = 8, b"", None, None
-    w = h = ctype = depth = 0
+    w = h = ctype = 0
     while pos < len(data):
         n, kind = struct.unpack(">I4s", data[pos:pos + 8])
         body = data[pos + 8:pos + 8 + n]
@@ -120,7 +129,7 @@ def png_average(path):
     raw = zlib.decompress(idat)
     stride = w * bpp
     prev = bytearray(stride)
-    rows = []
+    pixels = []
     i = 0
     for _ in range(h):
         f = raw[i]
@@ -141,28 +150,30 @@ def png_average(path):
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
                 line[x] = (line[x] + pr) & 255
-        rows.append(line)
         prev = line
-    tot = [0.0, 0.0, 0.0]
-    weight = 0.0
-    for line in rows:
         for x in range(w):
             px = line[x * bpp:(x + 1) * bpp]
             if ctype == 0:
-                r = g = b = px[0]; al = 255
+                pixels.append((px[0], px[0], px[0], 255))
             elif ctype == 2:
-                r, g, b = px; al = 255
+                pixels.append((px[0], px[1], px[2], 255))
             elif ctype == 3:
                 k = px[0]
                 r, g, b = plte[k * 3:k * 3 + 3]
-                al = trns[k] if trns and k < len(trns) else 255
+                pixels.append((r, g, b, trns[k] if trns and k < len(trns) else 255))
             elif ctype == 4:
-                r = g = b = px[0]; al = px[1]
+                pixels.append((px[0], px[0], px[0], px[1]))
             else:
-                r, g, b, al = px
-            wgt = al / 255.0
-            tot[0] += r * wgt; tot[1] += g * wgt; tot[2] += b * wgt
-            weight += wgt
+                pixels.append(tuple(px))
+    return w, h, pixels
+
+
+def average_colour(pixels):
+    tot, weight = [0.0, 0.0, 0.0], 0.0
+    for r, g, b, a in pixels:
+        wgt = a / 255.0
+        tot[0] += r * wgt; tot[1] += g * wgt; tot[2] += b * wgt
+        weight += wgt
     if weight == 0:
         return (1.0, 1.0, 1.0)
     return tuple(c / weight / 255.0 for c in tot)
@@ -172,16 +183,35 @@ def png_average(path):
 # Display-list simulation
 # --------------------------------------------------------------------------
 
+def wrap_flags(cm, s_axis):
+    """N64 tile clamp/mirror flags to DS TEXIMAGE_PARAM wrap/flip bits."""
+    wrap, flip = (DS_WRAP_S, DS_FLIP_S) if s_axis else (DS_WRAP_T, DS_FLIP_T)
+    tokens = [t.strip() for t in cm.split("|")]
+    if "G_TX_MIRROR" in tokens:
+        return wrap | flip  # mirrored repeat; identical to N64 inside the tile
+    if "G_TX_CLAMP" in tokens:
+        return 0
+    return wrap
+
+
+def shift_factor(shift):
+    # G_TX shift: 1..10 divide the coordinate by 2^n, 11..15 multiply by 2^(16-n).
+    if shift == 0:
+        return 1.0
+    return 1.0 / (1 << shift) if shift <= 10 else float(1 << (16 - shift))
+
+
 class Converter:
     def __init__(self, root, lod):
         self.root = root
         self.obj = root / OBJ
         self.lod = lod
         self.vtx_cache = {}
-        self.tex_cache = {}
+        self.textures = {}       # name -> index
+        self.texture_data = []   # dicts: name, w, h, pixels
         self.materials = {}      # key -> index
-        self.material_info = []  # (rgb floats, lit, desc)
-        self.tris = []           # (material, [(vtxinfo...)*3])
+        self.material_info = []  # (rgb floats, lit, texture index, ds flags, description)
+        self.tris = []           # (material, [vertex dict]*3)
         self.warnings = set()
 
     # -- assets ------------------------------------------------------------
@@ -196,25 +226,57 @@ class Converter:
             self.vtx_cache[name] = parse_vtx(read_inc(path))
         return self.vtx_cache[name]
 
-    def texture_color(self, name):
-        if name not in self.tex_cache:
+    def texture(self, name):
+        """Index of a texture, decoding it on first use; None if not found."""
+        if name not in self.textures:
             hits = sorted(self.root.glob("assets/objects/*/" + name + ".*png"))
             if not hits:
-                self.warnings.add("texture not found, using white: " + name)
-                self.tex_cache[name] = (1.0, 1.0, 1.0)
+                self.warnings.add("texture not found, drawing untextured: " + name)
+                self.textures[name] = None
             else:
-                self.tex_cache[name] = png_average(hits[0])
-        return self.tex_cache[name]
+                w, h, pixels = png_decode(hits[0])
+                for d in (w, h):
+                    if d < 8 or d > 1024 or d & (d - 1):
+                        raise SystemExit("%s: %dx%d is not a DS texture size" % (name, w, h))
+                self.textures[name] = len(self.texture_data)
+                self.texture_data.append({"name": name, "w": w, "h": h, "pixels": pixels})
+        return self.textures[name]
 
     def material(self, state):
-        tex = state["tex"] if state["tex_on"] else None
-        key = (tex, tuple(state["combine"]), state["prim"], state["env"], state["lit"])
+        tex = None
+        if state["tex_on"] and state["tex"] and uses_texel(state["combine"]):
+            if state["texgen"]:
+                # Environment-mapped highlights have no direct DS equivalent;
+                # keep them as a flat colour from the texture's average.
+                self.warnings.add("texture-gen material drawn as a flat colour: " + state["tex"])
+            else:
+                tex = self.texture(state["tex"])
+                # PNGs of CI textures are baked with the extractor's palette;
+                # make sure that is the palette this display list loads.
+                hits = sorted(self.root.glob("assets/objects/*/" + state["tex"] + ".*png"))
+                m = re.search(r"\.tlut_(\w+)\.png$", hits[0].name) if hits else None
+                if m and state["tlut"] and m.group(1) != state["tlut"]:
+                    raise SystemExit("%s is baked with %s but the display list loads %s" % (
+                        state["tex"], m.group(1), state["tlut"]))
+        if tex is not None:
+            texel = (1.0, 1.0, 1.0)  # the DS multiplies the texture in
+            flags = wrap_flags(state["cms"], True) | wrap_flags(state["cmt"], False)
+            desc = state["tex"]
+        else:
+            flags = 0
+            if state["tex_on"] and state["tex"]:
+                t = self.texture(state["tex"])
+                texel = average_colour(self.texture_data[t]["pixels"]) if t is not None else (1.0, 1.0, 1.0)
+                desc = state["tex"] + " (flat)"
+            else:
+                texel = (1.0, 1.0, 1.0)
+                desc = "untextured"
+        rgb = evaluate_combiner(state["combine"], texel, state["prim"], state["env"])
+        key = (tex, flags, tuple(round(c, 4) for c in rgb), state["lit"])
         if key not in self.materials:
-            texel = self.texture_color(tex) if tex else (1.0, 1.0, 1.0)
-            rgb = evaluate_combiner(state["combine"], texel, state["prim"], state["env"])
             self.materials[key] = len(self.material_info)
-            self.material_info.append((rgb, state["lit"], tex or "untextured"))
-        return self.materials[key]
+            self.material_info.append((rgb, state["lit"], -1 if tex is None else tex, flags, desc))
+        return self.materials[key], tex
 
     # -- display lists -----------------------------------------------------
     def run_dl(self, name, own_mtx, state):
@@ -236,15 +298,26 @@ class Converter:
                 n, v0 = num(args[1]), num(args[2])
                 src = self.vertices(arr)
                 for k in range(n):
-                    buf[v0 + k] = (src[start + k], state["mtx"], state["lit"])
+                    x, y, z, s, t, a, b, c, al = src[start + k]
+                    # The RSP scales texture coordinates by gsSPTexture at load time.
+                    buf[v0 + k] = {"pos": (x, y, z), "s": s * state["scale_s"] / 65536.0,
+                                   "t": t * state["scale_t"] / 65536.0, "nrm": (a, b, c),
+                                   "mtx": state["mtx"], "lit": state["lit"]}
             elif macro in ("gsSP1Triangle", "gsSP2Triangles"):
                 idx = [num(a) for a in args]
                 faces = [idx[0:3]] + ([idx[4:7]] if macro == "gsSP2Triangles" else [])
-                mat = self.material(state)
+                mat, tex = self.material(state)
                 for f in faces:
-                    verts = [buf[i] for i in f]
-                    if any(v is None for v in verts):
-                        raise SystemExit("%s: triangle uses unloaded vertex" % name)
+                    verts = []
+                    for i in f:
+                        v = buf[i]
+                        if v is None:
+                            raise SystemExit("%s: triangle uses unloaded vertex" % name)
+                        v = dict(v)
+                        # Texels = s/32 after tile shift, relative to the tile origin.
+                        v["u"] = (v["s"] / 32.0) * shift_factor(state["shift_s"]) - state["uls"] / 4.0
+                        v["v"] = (v["t"] / 32.0) * shift_factor(state["shift_t"]) - state["ult"] / 4.0
+                        verts.append(v)
                     self.tris.append((mat, verts))
             elif macro in ("gsDPLoadTextureBlock", "gsDPLoadTextureBlock_4b"):
                 src = args[0]
@@ -254,7 +327,18 @@ class Converter:
                         self.warnings.add("%s: unknown texture segment %s" % (name, src))
                     src = SEGMENT_TEXTURES.get(seg, src)
                 state["tex"] = src
+                # (timg, fmt, [siz,] w, h, pal, cms, cmt, masks, maskt, shifts, shiftt)
+                rest = args[6:] if macro == "gsDPLoadTextureBlock" else args[5:]
+                state["cms"], state["cmt"] = rest[0], rest[1]
+                state["shift_s"] = 0 if "NOLOD" in rest[4] else num(rest[4])
+                state["shift_t"] = 0 if "NOLOD" in rest[5] else num(rest[5])
+                state["uls"] = state["ult"] = 0
+            elif macro in ("gsDPLoadTLUT_pal256", "gsDPLoadTLUT_pal16"):
+                state["tlut"] = args[-1]
+            elif macro == "gsDPSetTileSize":
+                state["uls"], state["ult"] = num(args[1]), num(args[2])
             elif macro == "gsSPTexture":
+                state["scale_s"], state["scale_t"] = num(args[0]), num(args[1])
                 state["tex_on"] = args[-1] == "G_ON"
             elif macro == "gsDPSetCombineLERP":
                 state["combine"] = args
@@ -264,12 +348,13 @@ class Converter:
                 state["prim"] = tuple(num(a) for a in args[2:5])
             elif macro == "gsDPSetEnvColor":
                 state["env"] = tuple(num(a) for a in args[0:3])
-            elif macro == "gsSPSetGeometryMode":
-                if "G_LIGHTING" in args[0]:
-                    state["lit"] = True
-            elif macro == "gsSPClearGeometryMode":
-                if "G_LIGHTING" in args[0]:
-                    state["lit"] = False
+            elif macro in ("gsSPSetGeometryMode", "gsSPClearGeometryMode"):
+                on = macro == "gsSPSetGeometryMode"
+                flags = [f.strip() for f in args[0].split("|")]
+                if "G_LIGHTING" in flags:
+                    state["lit"] = on
+                if "G_TEXTURE_GEN" in flags:
+                    state["texgen"] = on
             elif macro == "gsSPDisplayList":
                 if args[0].startswith("0x"):
                     continue  # runtime-supplied (Player sets segment 0x0C)
@@ -291,6 +376,11 @@ def combine_mode(args):
     c1 = known.get(args[0], known["G_CC_MODULATEIA"])
     c2 = known.get(args[1], known["G_CC_PASS2"]) if len(args) > 1 else known["G_CC_PASS2"]
     return c1 + c2
+
+
+def uses_texel(args):
+    colour = args[0:4] + (args[8:12] if len(args) >= 12 else [])
+    return any(t in ("TEXEL0", "TEXEL1") for t in colour)
 
 
 def evaluate_combiner(args, texel, prim, env):
@@ -316,7 +406,7 @@ def evaluate_combiner(args, texel, prim, env):
 
 
 # --------------------------------------------------------------------------
-# Output
+# Build
 # --------------------------------------------------------------------------
 
 def build(root, lod):
@@ -349,23 +439,17 @@ def build(root, lod):
         if dl == "NULL":
             continue
         state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
-                 "prim": (255, 255, 255), "env": DEFAULT_ENV, "lit": True}
+                 "prim": (255, 255, 255), "env": DEFAULT_ENV, "lit": True, "texgen": False,
+                 "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
+                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None}
         before = len(conv.tris)
         conv.run_dl(dl, limb["mtx"], state)
         limb["tri_count"] = len(conv.tris) - before
-    for t in conv.tris:
-        for v in t[1]:
-            if not 0 <= v[1] < dl_count:
-                raise SystemExit("vertex matrix %d out of range" % v[1])
+    for _, verts in conv.tris:
+        for v in verts:
+            if not 0 <= v["mtx"] < dl_count:
+                raise SystemExit("vertex matrix %d out of range" % v["mtx"])
     return limbs, conv, dl_count
-
-
-ANIM_DIR = "assets/misc/link_animetion"
-ANIM_STRIDE = 22 * 3 + 1  # root translation + 21 limb rotations + face index
-DEFAULT_ANIMS = ("wait", "walk", "run", "landing_roll")
-# Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
-# scales the root translation by 0.64 so his feet reach the ground.
-CHILD_ROOT_SCALE = 0.64
 
 
 def load_animation(root, short):
@@ -380,8 +464,25 @@ def load_animation(root, short):
     return {"name": short, "frames": len(vals) // ANIM_STRIDE, "data": vals}
 
 
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
 def s8(v):
     return v - 256 if v > 127 else v
+
+
+def to_t16(texels):
+    v = int(round(texels * 16))
+    if not -32768 <= v <= 32767:
+        raise SystemExit("texture coordinate out of DS range: %r" % texels)
+    return v
+
+
+def ds_pixel(r, g, b):
+    # Direct-colour texel: bit 15 = opaque, then BGR555. Link's render modes are
+    # all opaque, so N64 texel alpha is ignored here as it is on the N64.
+    return 0x8000 | ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3)
 
 
 def write_header(path, limbs, conv, dl_count, lod, version, anims):
@@ -392,34 +493,43 @@ def write_header(path, limbs, conv, dl_count, lod, version, anims):
     first = 0
     for mat in sorted(batches):
         tris = batches[mat]
-        rgb, lit, desc = conv.material_info[mat]
+        rgb, lit, tex, flags, desc = conv.material_info[mat]
         for verts in tris:
-            for (x, y, z, s, t, a, b, c, al), m, vlit in verts:
-                if vlit:
+            for v in verts:
+                a, b, c = v["nrm"]
+                if v["lit"]:
                     a, b, c = s8(a), s8(b), s8(c)
-                vtx_lines.append("    {%d, %d, %d, %d, %d, %d, %d}," % (x, y, z, a, b, c, m))
+                u, t = (to_t16(v["u"]), to_t16(v["v"])) if tex >= 0 else (0, 0)
+                vtx_lines.append("    {%d, %d, %d, %d, %d, %d, %d, %d, %d}," % (
+                    v["pos"][0], v["pos"][1], v["pos"][2], a, b, c, u, t, v["mtx"]))
         count = len(tris) * 3
-        batch_lines.append("    {%3d, %3d, %3d, %d, %5d, %5d}, // %s" % (
+        batch_lines.append("    {%3d, %3d, %3d, %d, %2d, 0x%05X, %5d, %5d}, // %s" % (
             round(rgb[0] * 255), round(rgb[1] * 255), round(rgb[2] * 255),
-            1 if lit else 0, first, count, desc))
+            1 if lit else 0, tex, flags, first, count, desc))
         first += count
     limb_lines = []
     for i, l in enumerate(limbs):
         limb_lines.append("    {%d, %d, %d, %d, %d, %d}, // %2d %s (%d tris)" % (
             l["pos"][0], l["pos"][1], l["pos"][2], l["child"], l["sibling"], l["mtx"],
             i, l["name"], l.get("tri_count", 0)))
-    total = len(conv.tris)
+    tex_text, tex_table = [], []
+    for i, t in enumerate(conv.texture_data):
+        words = [ds_pixel(r, g, b) for r, g, b, a in t["pixels"]]
+        rows = ["    " + ", ".join("0x%04X" % w for w in words[k:k + 16]) + ","
+                for k in range(0, len(words), 16)]
+        tex_text.append("static const u16 link_tex_%d[%d] __attribute__((aligned(4))) = { // %s\n%s\n};" % (
+            i, len(words), t["name"], "\n".join(rows)))
+        tex_table.append("    {link_tex_%d, %d, %d}, // %s" % (i, t["w"], t["h"], t["name"]))
     anim_text = []
     for i, a in enumerate(anims):
-        rows = []
         d = a["data"]
-        for f in range(a["frames"]):
-            row = d[f * ANIM_STRIDE:(f + 1) * ANIM_STRIDE]
-            rows.append("    " + ", ".join(str(v) for v in row) + ",")
+        rows = ["    " + ", ".join(str(v) for v in d[f * ANIM_STRIDE:(f + 1) * ANIM_STRIDE]) + ","
+                for f in range(a["frames"])]
         anim_text.append("// index %d (LINK_ANIM_%s)\nstatic const s16 link_anim_%s_data[%d * LINK_ANIM_STRIDE] = {\n%s\n};\n" % (
             i, a["name"].upper(), a["name"], a["frames"], "\n".join(rows)))
     anim_table = "static const LinkAnim link_child_anims[LINK_CHILD_ANIM_COUNT] = {\n%s\n};\n" % "\n".join(
         "    {link_anim_%s_data, %d}," % (a["name"], a["frames"]) for a in anims)
+    total = len(conv.tris)
     text = """// GENERATED by scripts/convert_link_child.py from a local ZeldaRET extraction
 // (%s, %s LOD). Contains Nintendo model data: DO NOT COMMIT OR DISTRIBUTE.
 #ifndef LINK_CHILD_MODEL_H
@@ -429,6 +539,7 @@ def write_header(path, limbs, conv, dl_count, lod, version, anims):
 #define LINK_CHILD_MTX_COUNT %d
 #define LINK_CHILD_TRI_COUNT %d
 #define LINK_CHILD_BATCH_COUNT %d
+#define LINK_CHILD_TEXTURE_COUNT %d
 
 static const LinkLimb link_child_limbs[LINK_CHILD_LIMB_COUNT] = {
     // jointPos x, y, z, child, sibling, matrix slot
@@ -436,12 +547,19 @@ static const LinkLimb link_child_limbs[LINK_CHILD_LIMB_COUNT] = {
 };
 
 static const LinkVertex link_child_vertices[LINK_CHILD_TRI_COUNT * 3] = {
-    // x, y, z, normal (lit) or colour (unlit), matrix slot
+    // x, y, z, normal (lit) or colour (unlit), u, v (t16 texels), matrix slot
+%s
+};
+
+// Direct-colour (A1BGR5) textures.
+%s
+
+static const LinkTexture link_child_textures[LINK_CHILD_TEXTURE_COUNT] = {
 %s
 };
 
 static const LinkBatch link_child_batches[LINK_CHILD_BATCH_COUNT] = {
-    // r, g, b, lit, first vertex, vertex count
+    // r, g, b, lit, texture (-1 = none), DS wrap/flip bits, first vertex, vertex count
 %s
 };
 
@@ -450,15 +568,15 @@ static const LinkBatch link_child_batches[LINK_CHILD_BATCH_COUNT] = {
 %s
 %s
 #endif
-""" % (version, lod, len(limbs), dl_count, total, len(batch_lines),
-       "\n".join(limb_lines), "\n".join(vtx_lines), "\n".join(batch_lines),
-       len(anims), "\n".join(anim_text), anim_table)
+""" % (version, lod, len(limbs), dl_count, total, len(batch_lines), len(conv.texture_data),
+       "\n".join(limb_lines), "\n".join(vtx_lines), "\n\n".join(tex_text), "\n".join(tex_table),
+       "\n".join(batch_lines), len(anims), "\n".join(anim_text), anim_table)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
 
 
 # --------------------------------------------------------------------------
-# Preview (software render of the bind pose, for checking on a PC)
+# Preview (software render of posed frames, for checking on a PC)
 # --------------------------------------------------------------------------
 
 def mat_mul(a, b):
@@ -505,9 +623,25 @@ def pose_matrices(limbs, anim, frame):
     return out
 
 
-def write_preview(path, limbs, conv, anims):
+def sample_texture(t, flags, u, v):
+    """Nearest-texel lookup with DS clamp / repeat / mirrored-repeat rules."""
+    def coord(c, size, wrap, flip):
+        i = int(math.floor(c))
+        if not wrap:
+            return min(max(i, 0), size - 1)
+        if flip:
+            period = i // size
+            i %= size
+            return size - 1 - i if period & 1 else i
+        return i % size
+    x = coord(u, t["w"], flags & DS_WRAP_S, flags & DS_FLIP_S)
+    y = coord(v, t["h"], flags & DS_WRAP_T, flags & DS_FLIP_T)
+    return t["pixels"][y * t["w"] + x]
+
+
+def write_preview(path, limbs, conv, anims, textured=True):
     by_name = {a["name"]: a for a in anims}
-    # (title, animation, frame, camera yaw)
+    # (animation, frame, camera yaw)
     panels = [("wait", 0, 0.0), ("wait", 0, math.pi / 2), ("wait", 0, math.pi)]
     for name in ("walk", "run", "landing_roll"):
         if name in by_name:
@@ -519,13 +653,14 @@ def write_preview(path, limbs, conv, anims):
         tris = []
         for mat, verts in conv.tris:
             pts = []
-            for (x, y, z, s, t, a, b, c, al), m, lit in verts:
-                M = mats[m]
+            for v in verts:
+                M = mats[v["mtx"]]
+                x, y, z = v["pos"]
                 pts.append(tuple(M[r][0] * x + M[r][1] * y + M[r][2] * z + M[r][3] for r in range(3)))
-            tris.append((conv.material_info[mat][0], pts))
+            tris.append((conv.material_info[mat], pts, [(v.get("u", 0), v.get("v", 0)) for v in verts]))
         posed.append((tris, yaw))
     W, H, views = 180, 300, len(panels)
-    ys = [p[1] for tris, _ in posed for _, ps in tris for p in ps]
+    ys = [p[1] for tris, _ in posed for _, ps, _ in tris for p in ps]
     span = (max(ys) - min(ys)) * 1.1
     cy = (max(ys) + min(ys)) / 2
     img = bytearray(b"\x28\x2c\x38" * (W * views * H))
@@ -533,9 +668,9 @@ def write_preview(path, limbs, conv, anims):
     for v, (tris, yaw) in enumerate(posed):
         zbuf = [-1e18] * (W * H)
         cs, sn = math.cos(yaw), math.sin(yaw)
-        xs = [p[0] * cs + p[2] * sn for _, ps in tris for p in ps]
+        xs = [p[0] * cs + p[2] * sn for _, ps, _ in tris for p in ps]
         cx = (max(xs) + min(xs)) / 2
-        for rgb, pts in tris:
+        for (rgb, lit, tex, flags, desc), pts, uvs in tris:
             # rotate about Y; the camera looks down -Z at a model facing +Z.
             q = [(p[0] * cs + p[2] * sn - cx, p[1], -p[0] * sn + p[2] * cs) for p in pts]
             ux, uy, uz = (q[1][i] - q[0][i] for i in range(3))
@@ -543,7 +678,7 @@ def write_preview(path, limbs, conv, anims):
             n = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
             ln = math.sqrt(sum(c * c for c in n)) or 1.0
             shade = 0.35 + 0.65 * abs(sum(n[i] / ln * light[i] for i in range(3)))
-            col = bytes(min(255, int(c * 255 * shade)) for c in rgb)
+            t = conv.texture_data[tex] if (textured and tex >= 0) else None
             sp = [((p[0] / span) * H + W / 2, (0.5 - (p[1] - cy) / span) * H, p[2]) for p in q]
             minx = max(0, int(min(p[0] for p in sp))); maxx = min(W - 1, int(max(p[0] for p in sp)) + 1)
             miny = max(0, int(min(p[1] for p in sp))); maxy = min(H - 1, int(max(p[1] for p in sp)) + 1)
@@ -561,10 +696,18 @@ def write_preview(path, limbs, conv, anims):
                         continue
                     z = l0 * z0 + l1 * z1 + l2 * z2
                     k = py * W + px
-                    if z > zbuf[k]:
-                        zbuf[k] = z
-                        o = (py * W * views + v * W + px) * 3
-                        img[o:o + 3] = col
+                    if z <= zbuf[k]:
+                        continue
+                    zbuf[k] = z
+                    if t is not None:
+                        u = l0 * uvs[0][0] + l1 * uvs[1][0] + l2 * uvs[2][0]
+                        vv = l0 * uvs[0][1] + l1 * uvs[1][1] + l2 * uvs[2][1]
+                        tr, tg, tb, _ = sample_texture(t, flags, u, vv)
+                        base = (rgb[0] * tr / 255.0, rgb[1] * tg / 255.0, rgb[2] * tb / 255.0)
+                    else:
+                        base = rgb
+                    o = (py * W * views + v * W + px) * 3
+                    img[o:o + 3] = bytes(min(255, int(c * 255 * shade)) for c in base)
     raw = b"".join(b"\x00" + bytes(img[y * W * views * 3:(y + 1) * W * views * 3]) for y in range(H))
 
     def chunk(kind, body):
@@ -579,19 +722,20 @@ def main():
     ap.add_argument("--extracted", default="extracted/ntsc-1.2")
     ap.add_argument("--out", default="dsi-player-movement/source/link_child_model.h")
     ap.add_argument("--lod", choices=("near", "far"), default="near")
-    ap.add_argument("--preview", help="also write a PNG render of the bind pose")
+    ap.add_argument("--preview", help="also write a PNG render of posed frames")
     args = ap.parse_args()
 
     root = Path(args.extracted)
     limbs, conv, dl_count = build(root, args.lod)
     anims = [load_animation(root, a) for a in DEFAULT_ANIMS]
     write_header(Path(args.out), limbs, conv, dl_count, args.lod, root.name, anims)
-    for a in anims:
-        print("animation %-5s %3d frames" % (a["name"], a["frames"]))
     for w in sorted(conv.warnings):
         print("warning:", w, file=sys.stderr)
-    print("limbs: %d, matrices: %d, triangles: %d, materials: %d" % (
-        len(limbs), dl_count, len(conv.tris), len(conv.material_info)))
+    for a in anims:
+        print("animation %-12s %3d frames" % (a["name"], a["frames"]))
+    tex_bytes = sum(t["w"] * t["h"] * 2 for t in conv.texture_data)
+    print("limbs: %d, matrices: %d, triangles: %d, materials: %d, textures: %d (%d bytes of VRAM)" % (
+        len(limbs), dl_count, len(conv.tris), len(conv.material_info), len(conv.texture_data), tex_bytes))
     for l in limbs:
         if l["mtx"] >= 0:
             print("  %-30s mtx %2d  %4d tris" % (l["name"], l["mtx"], l.get("tri_count", 0)))

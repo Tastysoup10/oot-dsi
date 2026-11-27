@@ -46,12 +46,14 @@ This prototype reimplements a small, independent test of those concepts. It does
 1. Extract your NTSC 1.2 ROM with ZeldaRET's `make setup VERSION=ntsc-1.2`, and place the `extracted/ntsc-1.2` folder at the root of this repository (it is gitignored).
 2. From the repository root, run:
    `python scripts/convert_link_child.py --preview link_preview.png`
-   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, flat per-material colours, and the `wait`, `walk`, `run`, and `landing_roll` player animations. The preview is a PC render of the posed model, which you can use to check the conversion.
+   This writes `source/link_child_model.h` (gitignored) with the 21-limb skeleton, 697 near-LOD triangles, 16 textures (about 19 KiB of VRAM) with their texture coordinates and wrap modes, and the `wait`, `walk`, `run`, and `landing_roll` player animations. The preview is a PC render of the posed model, which you can use to check the conversion.
 3. Build as usual. When the header exists, Link replaces the placeholder rig and plays wait/walk/run animations according to your input. Without it, the placeholder is used, so CI builds still work.
 
 How it works: Link's mesh is skinned across limbs, so on the N64 a single triangle can use vertices from two limb matrices. The converter replays each display list's vertex buffer to record which of the 18 limb matrices transforms each vertex. On the DS, every limb matrix is built with the hardware matrix stack and stored in slots 12–29, and the mesh restores the right slot before each vertex.
 
-Limitations: there are no textures yet (each material uses its average texel colour times the combiner colours), the face uses default eyes and mouth, and the root translation is scaled by 0.64 as the game does for child Link. A `.nds` built with the model contains Nintendo data, so keep it local.
+Textures: every texture is converted to a DS direct-colour (A1BGR5) texture in VRAM bank A. This conversion is exact for N64 RGBA16 textures and for CI8 textures with RGBA16 palettes. The DS multiplies each texel by the lit vertex colour, which matches the N64 combiner's `TEXEL0 * SHADE * PRIMITIVE/ENVIRONMENT`, so the greyscale tunic textures are tinted with the tunic colour. Sampling is nearest-neighbour; the DS has no bilinear filtering.
+
+Limitations: the face uses default eyes and mouth, and the root translation is scaled by 0.64 as the game does for child Link. A `.nds` built with the model contains Nintendo data, so keep it local.
 
 ## Build and test
 

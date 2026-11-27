@@ -26,8 +26,28 @@ _Static_assert(LINK_CHILD_LIMB_COUNT * 3 + 4 == LINK_ANIM_STRIDE, "animation str
 _Static_assert(LINK_CHILD_ANIM_COUNT == LINK_ANIM_COUNT, "regenerate link_child_model.h");
 _Static_assert(LINK_MTX_SLOT_BASE + LINK_CHILD_MTX_COUNT <= 31, "matrix stack has 31 slots");
 
+static int texture_names[LINK_CHILD_TEXTURE_COUNT];
+
 int link_model_available(void) { return 1; }
 int link_model_triangle_count(void) { return LINK_CHILD_TRI_COUNT; }
+
+int link_model_init(void)
+{
+    // Texture coordinates are passed through the texture matrix.
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+
+    glGenTextures(LINK_CHILD_TEXTURE_COUNT, texture_names);
+    for (int i = 0; i < LINK_CHILD_TEXTURE_COUNT; i++) {
+        const LinkTexture *t = &link_child_textures[i];
+        glBindTexture(0, texture_names[i]);
+        if (!glTexImage2D(0, 0, GL_RGB, t->width, t->height, 0, TEXGEN_TEXCOORD, t->pixels))
+            return 0;
+    }
+    glBindTexture(0, 0);
+    return 1;
+}
 
 int link_model_anim_frames(int anim)
 {
@@ -102,6 +122,15 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
     for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
         const LinkBatch *batch = &link_child_batches[b];
         const rgb diffuse = RGB15(batch->r >> 3, batch->g >> 3, batch->b >> 3);
+        const int textured = batch->texture >= 0;
+        if (textured) {
+            // The DS multiplies the texel by the lit vertex colour, matching
+            // the N64 combiner's TEXEL0 * SHADE * PRIMITIVE/ENVIRONMENT.
+            glBindTexture(0, texture_names[batch->texture]);
+            glTexParameter(0, TEXGEN_TEXCOORD | batch->tex_flags);
+        } else {
+            glBindTexture(0, 0);
+        }
         if (batch->lit) {
             glMaterialf(GL_AMBIENT, RGB15(batch->r >> 4, batch->g >> 4, batch->b >> 4));
             glMaterialf(GL_DIFFUSE, diffuse);
@@ -120,6 +149,8 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
                 current = v->mtx;
                 glRestoreMatrix(LINK_MTX_SLOT_BASE + current);
             }
+            if (textured)
+                glTexCoord2t16(v->u, v->v);
             if (batch->lit)
                 glNormal(pack_normal(v->a, v->b, v->c));
             else
@@ -129,12 +160,14 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE])
         glEnd();
     }
 
+    glBindTexture(0, 0);
     glPopMatrix(1);
 }
 
 #else  // no generated model: the prototype keeps its placeholder rig
 
 int link_model_available(void) { return 0; }
+int link_model_init(void) { return 1; }
 int link_model_triangle_count(void) { return 0; }
 int link_model_anim_frames(int anim) { (void)anim; return 1; }
 void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
