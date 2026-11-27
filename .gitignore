@@ -12,3 +12,5 @@ dsi-*/build/
 __pycache__/
 scene_model.h
 music_model.h
+npc_model.h
+text_model.h

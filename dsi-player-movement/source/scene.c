@@ -17,6 +17,24 @@
 static int texture_names[SCENE_TEXTURE_COUNT];
 static u32 *batch_lists[SCENE_BATCH_COUNT];  // packed geometry commands per batch
 static int current = SCENE_RENDER_INDEX;
+static const s16 (*actor_cylinders)[5];
+static int actor_cylinder_count;
+
+void scene_set_actor_cylinders(const s16 (*cylinders)[5], int count)
+{
+    actor_cylinders = cylinders;
+    actor_cylinder_count = count;
+}
+
+static void push_cylinder(const s16 *c, float *px, float *pz, float y, float radius)
+{
+    if (y < c[1] - 10 || y - 22 > c[1] + c[4]) return;
+    const float dx = *px - c[0], dz = *pz - c[2];
+    const float dist = sqrtf(dx * dx + dz * dz), min = c[3] + radius;
+    if (dist >= min || dist < 0.01f) return;
+    *px = c[0] + dx / dist * min;
+    *pz = c[2] + dz / dist * min;
+}
 static const SceneDef *cur = &scene_defs[SCENE_RENDER_INDEX];
 #define COL (cur->col)
 
@@ -223,8 +241,8 @@ static void draw_batch(const SceneBatch *b)
         fmt |= POLY_ALPHA(b->alpha) | POLY_ID(1);
     else
         fmt |= POLY_ALPHA(31);
-    if (b->kind == SCENE_KIND_DECAL)
-        fmt |= POLY_DEPTH_TEST_EQUAL; // drawn onto the surface below, as N64 decal Z mode
+    // Decals (N64 decal Z mode: the paths) use the normal depth test: the
+    // converter lifts them off the ground (convert_scene.py, lift_decals).
     if (b->lit) {
         fmt |= POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1;
         glMaterialf(GL_DIFFUSE, RGB15(b->r >> 3, b->g >> 3, b->b >> 3));
@@ -450,15 +468,10 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
     }
     // Props' collision cylinders (bushes, rocks, signs...): push out sideways
     // when the heights overlap (y is checked WALL_HEIGHT above the feet).
-    for (int i = 0; i < COL.cylinder_count; i++) {
-        const s16 *c = COL.cylinders[i];
-        if (y < c[1] - 10 || y - 22 > c[1] + c[4]) continue;
-        const float dx = *px - c[0], dz = *pz - c[2];
-        const float dist = sqrtf(dx * dx + dz * dz), min = c[3] + radius;
-        if (dist >= min || dist < 0.01f) continue;
-        *px = c[0] + dx / dist * min;
-        *pz = c[2] + dz / dist * min;
-    }
+    for (int i = 0; i < COL.cylinder_count; i++)
+        push_cylinder(COL.cylinders[i], px, pz, y, radius);
+    for (int i = 0; i < actor_cylinder_count; i++)
+        push_cylinder(actor_cylinders[i], px, pz, y, radius);
 }
 
 int scene_exit_at(float x, float y, float z, float radius, float wall_y, int *scene, int *spawn)
@@ -555,6 +568,7 @@ int scene_available(void) { return 0; }
 const char *scene_name(void) { return ""; }
 int scene_triangle_count(void) { return 0; }
 int scene_init(void) { return 1; }
+void scene_set_actor_cylinders(const s16 (*cylinders)[5], int count) { (void)cylinders; (void)count; }
 int scene_load(int index) { (void)index; return 0; }
 int scene_current(void) { return 0; }
 int scene_is_prerendered(void) { return 0; }

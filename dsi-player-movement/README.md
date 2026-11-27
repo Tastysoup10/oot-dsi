@@ -123,6 +123,50 @@ Walking through a doorway in Kokiri Forest enters the building, and walking out 
 
 `AUTOPLAY_TEST` is unchanged. The transitions were tested on a PC: Link was walked through every doorway and back out using the converted collision data, and each time he arrived at the right building and back at the right forest spawn.
 
+## Optional: townspeople
+
+`source/npc.c` draws Kokiri Forest's characters: the Kokiri children, Mido and Saria. Generate them from the repository root:
+
+`python scripts/convert_npcs.py`
+
+This writes `source/npc_model.h` (gitignored), with four models: a Kokiri boy, a Kokiri girl, Mido and Saria (about 415–460 triangles each). It also writes the ten characters placed in the forest's main layer while Link is a child, with the pose each starts in.
+
+- **Models**: each is assembled as the game does it:
+  - the body skeleton, and for the Kokiri the head model drawn at the head limb
+  - tunic and boot colours supplied through segments 0x08/0x09
+  - eye (and Saria's mouth) textures swapped per frame for blinking
+  - display lists, textures and skinning go through the same code as Link
+- **Animations**: read from the N64 animation format (frame data, per-joint indices and the static-value cutoff) and looped, or held still for the standing poses.
+- **Collision**: each character has a cylinder that Link is pushed out of, like the props.
+- **Polygon budget**: characters are culled outside the view and beyond 1600 units, back faces are culled as for N64 actors, and they are drawn nearest first while the frame's polygon RAM has room (1950 of 2048). The bottom screen shows how many are drawn.
+
+Tested on a PC: every character stands on the floor, blocks Link when he walks into it on the same level, and has valid animation data.
+
+Not yet: turning the head and body towards Link, talking, walking routines, the characters inside the houses, and shadows.
+
+## Optional: talking and signs
+
+Press A in front of a character to talk, or in front of a sign to read it; the bottom screen shows "A: Speak" or "A: Check" when something is in range. Generate the dialogue from the repository root (after `convert_npcs.py`):
+
+`python scripts/convert_text.py`
+
+This writes `source/text_model.h` (gitignored).
+
+- **Messages**: the English messages that the converted characters and signs use, plus every message they lead on to, read from `text/message_data.h`. That is 32 of the game's 2,075.
+  - Characters: each has the message it says at the start of the game and the one after you have spoken to it once, as `EnKo_GetTextIdChild`, `EnMd_GetTextIdKokiriForest` and `EnSa_GetTextId` choose them before the story moves on.
+  - Signs: they show message `0x0300 | params`, as `EnKanban` does.
+- **The text box** is drawn on the top screen as in the game:
+  - a translucent box (black for people, brown for signs) as a 3D quad, with the text on a 2D layer in front of the 3D (main BG1 in VRAM F)
+  - text typed out; A shows the rest of the box, then goes on
+  - page breaks, colours and the player's name ("Link")
+  - follow-on messages, timed breaks and two/three-way choices (pick with up/down and A)
+  - long lines word-wrapped to the DS font's 30 columns
+- **Behaviour**: while a box is open Link stands still. A talks instead of rolling when someone is in range.
+
+Tested on a PC with the converted messages: all 32 run to the end; each character gives its first message, then its repeat message, only when Link faces it; each sign reads from the front and not from behind.
+
+Not yet: what happens after a choice (the speaker's reaction), item icons and sound effects in messages, the game's own font (the DS's 8×8 font is used), and characters turning to face Link.
+
 ## Optional: music
 
 `source/music.c` plays an OOT music sequence on the DS sound hardware. Generate it from the repository root:

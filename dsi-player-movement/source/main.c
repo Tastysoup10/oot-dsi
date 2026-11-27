@@ -16,6 +16,8 @@
 #include "oot_camera.h"
 #include "player.h"
 #include "music.h"
+#include "npc.h"
+#include "text.h"
 
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
@@ -161,6 +163,8 @@ static void place_player(Player *player, OotCamera *cam, int spawn)
         u8 ar, ag, ab;
         scene_ambient(&ar, &ag, &ab);
         link_model_set_ambient(ar, ag, ab);
+        npc_set_ambient(ar, ag, ab);
+        npc_set_scene(scene_current());
         const rgb sky = scene_sky_color();
         glClearColor(sky & 31, (sky >> 5) & 31, (sky >> 10) & 31, 31);
         scene_setup_fog();
@@ -201,6 +205,7 @@ int main(void)
     vramSetBankH(VRAM_H_SUB_BG);
     consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
     videoSetMode(MODE_0_3D);
+    text_init();                  // dialogue layer on the top screen (VRAM F)
     glInit();
     glEnable(GL_ANTIALIAS);
     // Textures live in VRAM banks A and B (256 KiB): Link needs ~54 KiB and
@@ -209,7 +214,7 @@ int main(void)
     vramSetBankB(VRAM_B_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE); // palettes for A5I3 textures
     glEnable(GL_TEXTURE_2D);
-    const int textures_ok = link_model_init() && scene_init();
+    const int textures_ok = link_model_init() && npc_init() && scene_init();
     glClearColor(4, 6, 12, 31);
     glClearPolyID(63);
     glClearDepth(0x7FFF);
@@ -229,6 +234,7 @@ int main(void)
     int fade = 0;                 // > 0: fading out to a new scene, < 0: fading in
     int next_scene = 0, next_spawn = 0;
     int exit_armed = 0;           // exits work once Link has stood off them
+    int talk_hint = 0;            // 1: A speaks, 2: A reads a sign
     if (music_available())
         music_start();          // Kokiri Forest's theme, from the converted sequence
     int sim_step = 0;        // 60 Hz simulation steps; the camera runs on every third (20 Hz)
@@ -281,6 +287,29 @@ int main(void)
             scene_fixed_camera(e, a);
             input_yaw = (s16)(atan2f(a[0] - e[0], a[2] - e[2]) * (32768.0f / 3.14159265f));
         }
+        // Talking: A speaks to the character or reads the sign in front of
+        // Link (instead of rolling); while a box is open Link stands still.
+        int talk_id = 0;
+        if (text_active()) {
+            text_update(down);
+            held = 0;
+            down = 0;
+        } else if (use_scene && fade == 0 && player.state == PS_GROUND) {
+            talk_id = npc_talk_peek(player.x, player.z, player.shape_yaw);
+            int is_sign = 0;
+            if (!talk_id) {
+                talk_id = text_sign_peek(scene_current(), player.x, player.z, player.shape_yaw);
+                is_sign = talk_id != 0;
+            }
+            if (talk_id && (down & KEY_A)) {
+                if (!is_sign) npc_talk(player.x, player.z, player.shape_yaw);
+                if (text_start(talk_id)) {
+                    held = 0;
+                    down = 0;
+                }
+            }
+            talk_hint = talk_id ? (is_sign ? 2 : 1) : 0;
+        }
         if (fade > 0 || arrival_walk > 0) {
             // Through a doorway: Link keeps going forward while the screen
             // fades, and walks a few steps in when he arrives.
@@ -326,6 +355,7 @@ int main(void)
         setBrightness(1, fade > 0 ? -16 * (FADE_FRAMES - fade) / FADE_FRAMES
                        : fade < 0 ? -16 * -fade / FADE_FRAMES : 0);
         music_update(steps);
+        npc_update(steps);
         const u32 t_update = cpuGetTiming();
 
         if (++frame_counter % 6 == 0) {
@@ -340,10 +370,10 @@ int main(void)
                    (int)((u16)player.shape_yaw * 360 / 65536));
             if (use_scene) {
                 STATUS(10, "%s pos %d %d %d", scene_name(), (int)player.x, (int)player.y, (int)player.z);
-                STATUS(11, "Tris sent %d of %d", sent,
-                       scene_triangle_count() + (use_link ? link_model_triangle_count() : 0));
+                STATUS(11, "Tris sent %d  people %d/%d", sent, npc_drawn_count(), npc_active_count());
             }
-            STATUS(12, "Polygons %d / 2048", polygons);
+            STATUS(12, "Polygons %d / 2048  %s", polygons,
+                   text_active() ? "[talking]" : talk_hint == 1 ? "A: Speak" : talk_hint == 2 ? "A: Check" : "");
             STATUS(13, "Vertices %d / 6144", vertices);
             if (use_link)
                 STATUS(14, "%s: %s  music %d", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
@@ -389,6 +419,13 @@ int main(void)
             draw_link(&player);
         else
             draw_placeholder(&player);
+        if (use_scene) {
+            // Townspeople last, nearest first, while polygon RAM has room.
+            float fx = at[0] - eye[0], fy = at[1] - eye[1], fz = at[2] - eye[2];
+            const float len = sqrtf(fx * fx + fy * fy + fz * fz);
+            sent += npc_draw(eye[0], eye[1], eye[2], fx / len, fy / len, fz / len);
+        }
+        text_draw_box();
         const u32 t_end = cpuGetTiming();
         work_us = timerTicks2usec(t_end - frame_start);
         phase_us[0] = timerTicks2usec(t_update - frame_start);

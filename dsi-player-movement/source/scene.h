@@ -169,6 +169,10 @@ int scene_camera_clip(const float at[3], float eye[3]);
 // Highest floor at (x, z) whose height is <= y_top. Returns 0 if none.
 int scene_floor_height(float x, float z, float y_top, float *floor_y);
 
+// Moving actors' collision cylinders (x, y, z, radius, height), pushed out
+// of in scene_push_walls like the static props'. The array must stay valid.
+void scene_set_actor_cylinders(const s16 (*cylinders)[5], int count);
+
 // Push a vertical cylinder (centre x/z, checked at height y) out of walls.
 // If touched is not NULL it receives the closest wall touched.
 void scene_push_walls(float *x, float *z, float y, float radius, SceneWall *touched);

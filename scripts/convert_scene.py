@@ -346,6 +346,35 @@ class SceneConverter:
             self.prop_count += 1
         return out
 
+    # -- decals --------------------------------------------------------------
+    def lift_decals(self, batches):
+        """Raise flat overlay surfaces (the paths) DECAL_LIFT units off the
+        ground they lie on. The N64 draws them in decal Z mode, which accepts
+        depths within a tolerance of the ground's; the DS has no reliable
+        equivalent (its "equal" test flickers where the path's and the
+        ground's interpolated depths differ, and a proportional offset is too
+        small near the camera), so the path gets a real geometric margin and
+        is drawn with the normal depth test."""
+        lifted = 0
+        for b in batches:
+            soft = b["tex"] >= 0 and self.texture_data[b["tex"]]["fmt"] == 1
+            if not (b["kind"] == KIND_DECAL or (b["kind"] == KIND_TRANSLUCENT and soft)):
+                continue
+            vs = b["verts"]
+            for i in range(0, len(vs) - 2, 3):
+                a, c, d = (vs[i + k]["pos"] for k in range(3))
+                e1 = [c[k] - a[k] for k in range(3)]
+                e2 = [d[k] - a[k] for k in range(3)]
+                n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                ln = math.sqrt(sum(x * x for x in n)) or 1.0
+                if abs(n[1]) / ln < 0.7:
+                    continue        # not lying on a floor
+                for k in range(3):
+                    p = vs[i + k]["pos"]
+                    vs[i + k]["pos"] = (p[0], p[1] + DECAL_LIFT, p[2])
+                lifted += 1
+        self.decals_lifted = getattr(self, "decals_lifted", 0) + lifted
+
     # -- rooms ---------------------------------------------------------------
     def convert_room(self, room_name, room_index):
         files = sorted(self.dir.glob(room_name + "_*_RoomShapeCullable_*_CullableEntries.inc.c"))
@@ -363,6 +392,7 @@ class SceneConverter:
                     batches.extend(b for b in self.convert_dl(dl, translucent) if b["verts"])
             self.source_chunks += 1
         batches.extend(self.convert_props(room_name))
+        self.lift_decals(batches)
         # The game's chunks are large (up to ~1200 units radius); regroup the
         # room's triangles into compact clusters so the DS only sends geometry
         # that can be in view.
@@ -374,6 +404,7 @@ class SceneConverter:
 
 
 CLUSTER_SIZE = 800  # world units per cluster cell in x and z (child Link is ~45 tall)
+DECAL_LIFT = 3      # world units the paths are raised off the ground (see lift_decals)
 
 # Scene_DrawConfigKokiriForest segments (see the gsSPDisplayList handler).
 SEGMENT_SCROLL = {0x08: 1, 0x09: 2}   # SceneBatch.scroll: 1 fast (10/frame), 2 slow (1/frame)
@@ -935,6 +966,7 @@ def main():
                   "(opaque %d, cutout %d, translucent %d, decal %d)" % (
                       name, len(rooms), conv.source_chunks, len(conv.chunks), len(conv.batches),
                       sum(kinds.values()), kinds.get(0, 0), kinds.get(1, 0), kinds.get(2, 0), kinds.get(3, 0)))
+            print("  path triangles lifted off the ground: %d" % getattr(conv, "decals_lifted", 0))
             print("  textures: %d (%d bytes of VRAM); props: %d baked in, %d collision cylinders; "
                   "scrolling batches: %d" % (
                       len(conv.texture_data), sum(t["w"] * t["h"] * (1 if t["fmt"] == 1 else 2)
