@@ -46,6 +46,7 @@ typedef struct {
     s16 nx, ny, nz;     // unit normal * 32767
     s16 dist;           // plane: n . p + dist = 0
     u8 wall_type;       // SURFACETYPE0 wall type: 2 = ladder, 4 = climbable (vines)
+    u8 ignore_camera;   // COLPOLY_IGNORE_CAMERA: the camera passes through it
 } SceneColPoly;
 
 enum { SCENE_WALL_LADDER = 2, SCENE_WALL_VINES = 4 };
@@ -84,6 +85,10 @@ void scene_ambient(u8 *r, u8 *g, u8 *b);
 // Returns the number of triangles sent to the geometry engine.
 int scene_draw(float eye_x, float eye_y, float eye_z, float fwd_x, float fwd_y, float fwd_z,
                 float world_to_ds);
+
+// Camera collision (Camera_BGCheck): if the line from at to eye hits solid
+// geometry, move eye in front of the hit. Returns 1 if it was moved.
+int scene_camera_clip(const float at[3], float eye[3]);
 
 // Highest floor at (x, z) whose height is <= y_top. Returns 0 if none.
 int scene_floor_height(float x, float z, float y_top, float *floor_y);

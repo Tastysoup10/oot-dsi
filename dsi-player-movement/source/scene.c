@@ -338,6 +338,48 @@ void scene_push_walls(float *px, float *pz, float y, float radius, SceneWall *to
     }
 }
 
+int scene_camera_clip(const float at[3], float eye[3])
+{
+    const float d[3] = { eye[0] - at[0], eye[1] - at[1], eye[2] - at[2] };
+    float best = 1.0f;
+    // Grid cells covered by the segment's bounding box (it is short).
+    const int x0 = (int)fminf(at[0], eye[0]), x1 = (int)fmaxf(at[0], eye[0]);
+    const int z0 = (int)fminf(at[2], eye[2]), z1 = (int)fmaxf(at[2], eye[2]);
+    for (int cz = z0; cz <= z1 + 255; cz += 256) {
+        for (int cx = x0; cx <= x1 + 255; cx += 256) {
+            const int cell = cell_index(cx > x1 ? x1 : cx, cz > z1 ? z1 : cz);
+            if (cell < 0) continue;
+            for (int k = scene_grid_start[cell]; k < scene_grid_start[cell + 1]; k++) {
+                const SceneColPoly *p = &scene_col_polys[scene_grid_polys[k]];
+                if (p->ignore_camera) continue;
+                // Moller-Trumbore segment / triangle test.
+                const s16 *a = scene_col_vtx[p->v[0]], *b = scene_col_vtx[p->v[1]], *c = scene_col_vtx[p->v[2]];
+                const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                const float e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                const float pv[3] = { d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0] };
+                const float det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+                if (fabsf(det) < 1e-6f) continue;
+                const float inv = 1.0f / det;
+                const float tv[3] = { at[0] - a[0], at[1] - a[1], at[2] - a[2] };
+                const float u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv;
+                if (u < 0.0f || u > 1.0f) continue;
+                const float qv[3] = { tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0] };
+                const float v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) * inv;
+                if (v < 0.0f || u + v > 1.0f) continue;
+                const float t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+                if (t > 0.0f && t < best) best = t;
+            }
+        }
+    }
+    if (best >= 1.0f) return 0;
+    // Stop a little in front of the wall (8 units), but not inside the head.
+    const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    float t = best - 8.0f / (len > 1.0f ? len : 1.0f);
+    if (t < 0.1f) t = 0.1f;
+    for (int i = 0; i < 3; i++) eye[i] = at[i] + d[i] * t;
+    return 1;
+}
+
 #else  // no generated scene
 
 int scene_available(void) { return 0; }
@@ -358,6 +400,7 @@ int scene_floor_height(float x, float z, float y_top, float *floor_y)
     (void)x; (void)z; (void)y_top; (void)floor_y;
     return 0;
 }
+int scene_camera_clip(const float at[3], float eye[3]) { (void)at; (void)eye; return 0; }
 void scene_push_walls(float *x, float *z, float y, float radius, SceneWall *touched)
 {
     (void)x; (void)z; (void)y; (void)radius;

@@ -281,6 +281,7 @@ int main(void)
         // Interpolate between the last two 20 Hz camera updates for smooth 60 fps.
         float eye[3], at[3];
         oot_camera_view(&cam, (sim_step % 3) / 3.0f, eye, at);
+        if (use_scene) scene_camera_clip(at, eye);   // keep the camera out of walls
         gluLookAt(eye[0] * OOT_TO_DS, eye[1] * OOT_TO_DS, eye[2] * OOT_TO_DS,
                   at[0] * OOT_TO_DS, at[1] * OOT_TO_DS, at[2] * OOT_TO_DS,
                   0.0f, 1.0f, 0.0f);

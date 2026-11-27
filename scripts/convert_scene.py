@@ -347,6 +347,7 @@ def parse_collision(scene_dir):
             continue
         n = tuple(float(x) for x in g[7:10])
         polys.append({"v": (int(g[1]), int(g[3]), int(g[5])), "n": n, "type": int(g[0]),
+                      "nocam": "IGNORE_CAMERA" in g[2] or (g[2].strip().isdigit() and int(g[2]) & 1),
                       "ns": tuple(int(x * 32767) for x in n), "dist": num(g[10])})
     count = len(re.findall(r"//\s*type", text))
     if matched != count:
@@ -409,7 +410,8 @@ def write_header(path, conv, scene, col, spawn, light):
     if len(flat) > 65535 or len(polys) > 65535:
         raise SystemExit("collision grid too large for u16 indices")
     pv = ["    {%d, %d, %d}," % v for v in vtx]
-    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d}," % (p["v"] + p["ns"] + (p["dist"], p["wall"])) for p in polys]
+    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d, %d}," % (p["v"] + p["ns"] + (p["dist"], p["wall"], 1 if p["nocam"] else 0))
+          for p in polys]
 
     def rows(vals, per=24):
         return "\n".join("    " + ", ".join(str(x) for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
