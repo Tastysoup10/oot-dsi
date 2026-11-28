@@ -35,6 +35,21 @@ enum {
     LINK_ANIM_RUN_JUMP_END,
     LINK_ANIM_LANDING_WAIT, LINK_ANIM_JUMP_CLIMB_WAIT,
     LINK_ANIM_SIDE_RUN_L_SWORD, LINK_ANIM_SIDE_RUN_R_SWORD,
+    // Taking damage: small hits (front, front locked on, back, back locked
+    // on), then the large ones in the same order (D_808544B0).
+    LINK_ANIM_HIT_SMALL_FRONT, LINK_ANIM_HIT_SMALL_FRONT_R, LINK_ANIM_HIT_SMALL_BACK, LINK_ANIM_HIT_SMALL_BACK_R,
+    LINK_ANIM_HIT_FRONT, LINK_ANIM_HIT_FRONT_R, LINK_ANIM_HIT_BACK, LINK_ANIM_HIT_BACK_R,
+    LINK_ANIM_FRONT_DOWN_A, LINK_ANIM_BACK_DOWN_A, LINK_ANIM_FRONT_DOWN_B, LINK_ANIM_BACK_DOWN_B,
+    LINK_ANIM_FRONT_DOWN_WAKE, LINK_ANIM_BACK_DOWN_WAKE, LINK_ANIM_DEATH,
+    LINK_ANIM_DEFENSE_HIT, LINK_ANIM_Z_DEFENSE_HIT,
+    LINK_ANIM_JUMP_SLASH, LINK_ANIM_JUMP_SLASH_HIT, LINK_ANIM_JUMP_SLASH_END,
+    LINK_ANIM_SWIM_WAIT, LINK_ANIM_SWIM, LINK_ANIM_WAIT_TO_SWIM, LINK_ANIM_LAND_TO_SWIM,
+    LINK_ANIM_DIVE_START, LINK_ANIM_DIVE_END, LINK_ANIM_SWIM_CLIMB_OUT,
+    LINK_ANIM_SWIM_HIT, LINK_ANIM_SWIM_DEATH,
+    // Holding a Deku Stick (PLAYER_ANIMTYPE_3).
+    LINK_ANIM_WAIT_LONG, LINK_ANIM_WALK_LONG, LINK_ANIM_RUN_LONG,
+    LINK_ANIM_SIDE_WALK_LONG, LINK_ANIM_SIDE_RUN_L_LONG, LINK_ANIM_SIDE_RUN_R_LONG,
+    LINK_ANIM_THROW_NUT, LINK_ANIM_THROW_NUT_END,
     LINK_ANIM_COUNT
 };
 
@@ -48,6 +63,8 @@ enum {
     LINK_GROUP_RIGHT_HAND,          // open right hand
     LINK_GROUP_RIGHT_FIST_SHIELD,   // Deku Shield held in the right fist
     LINK_GROUP_BACK_SHIELD_SWORD,   // Deku Shield on the back over the sheathed sword
+    LINK_GROUP_LEFT_FIST_STICK,     // left fist holding a Deku Stick
+    LINK_GROUP_RIGHT_FIST,          // closed right hand
 };
 #define LINK_GROUP_BIT(g) (1u << LINK_GROUP_##g)
 
@@ -92,6 +109,13 @@ int link_model_available(void);
 // Ambient light level (0-255 per channel) applied to Link's materials; the
 // DS lights 0 and 1 provide the directional light. Default 128.
 void link_model_set_ambient(u8 r, u8 g, u8 b);
+
+// Red glow while Link is hurt (the damage flicker's fog colour), 0-31.
+void link_model_set_damage_tint(int red);
+
+// Pitch of the whole body about the root for the next draw (swimming down
+// or up, Player::unk_6C2), N64 binary angle.
+void link_model_set_root_pitch(s16 pitch);
 
 // Upload Link's textures. Call once after glInit(), with a VRAM bank mapped
 // for textures (e.g. vramSetBankA(VRAM_A_TEXTURE)) and GL_TEXTURE_2D enabled.

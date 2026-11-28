@@ -378,6 +378,18 @@ static int inside_xz(const SceneColPoly *p, int x, int z)
     return (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
 }
 
+int scene_water_surface(float x, float z, float *surface_y)
+{
+    for (int i = 0; i < cur->water_count; i++) {
+        const SceneWaterBox *w = &cur->water[i];
+        if (x >= w->x_min && x <= w->x_min + w->x_length && z >= w->z_min && z <= w->z_min + w->z_length) {
+            *surface_y = w->y_surface;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int scene_floor_height(float fx, float fz, float y_top, float *floor_y)
 {
     const int x = (int)fx, z = (int)fz;
@@ -602,6 +614,11 @@ int scene_draw(float ex, float ey, float ez, float fx, float fy, float fz, float
 int scene_floor_height(float x, float z, float y_top, float *floor_y)
 {
     (void)x; (void)z; (void)y_top; (void)floor_y;
+    return 0;
+}
+int scene_water_surface(float x, float z, float *surface_y)
+{
+    (void)x; (void)z; (void)surface_y;
     return 0;
 }
 int scene_camera_clip(const float at[3], float eye[3]) { (void)at; (void)eye; return 0; }

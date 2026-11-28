@@ -4,7 +4,9 @@
 // An independent reimplementation of the behaviour of OOT's player actor as
 // documented by the ZeldaRET decompilation (z_player.c, z_player_lib.c):
 // running, rolling, Z-targeting, automatic jumps off ledges, ledge climbing,
-// ladders and vines, the Kokiri Sword and the Deku Shield. No game code is included.
+// ladders and vines, the Kokiri Sword and the Deku Shield, the jump attack,
+// taking damage and dying, swimming, and the Deku Stick and Deku Nuts.
+// No game code is included.
 #ifndef OOT_DSI_PLAYER_H
 #define OOT_DSI_PLAYER_H
 
@@ -23,7 +25,36 @@ typedef enum {
     PS_ATTACK,      // Kokiri Sword slash
     PS_SHIELD,      // standing behind the Deku Shield (Player_Action_80843188)
     PS_SHIELD_END,  // lowering it (PLAYER_ANIMGROUP_defense_end)
+    PS_SHIELD_HIT,  // an attack bounced off the shield (Player_Action_808435C4)
+    PS_HIT,         // flinching from a hit (Player_Action_8084370C)
+    PS_KNOCKDOWN,   // knocked down, lying, getting up (Player_Action_8084377C / 80843954 / 80843A38)
+    PS_DEAD,        // out of health (Player_Action_80843CEC / 8084E368)
+    PS_JUMP_SLASH,  // the jump attack, in the air (Player_Action_80844AF4)
+    PS_SWIM,        // in deep water (see SwimMode)
+    PS_THROW,       // throwing a Deku Nut (Player_Action_8084E604)
 } PlayerState;
+
+typedef enum {
+    SW_IDLE,        // treading water (Player_Action_8084D610)
+    SW_MOVE,        // swimming (Player_Action_8084D84C)
+    SW_DIVE,        // diving and coming back up (Player_Action_8084DC48)
+    SW_SURFACE,     // breaking the surface after a dive (Player_Action_8084E1EC)
+    SW_HIT,         // hit while swimming (Player_Action_8084E30C)
+} SwimMode;
+
+// Items on the X button (the game's C buttons).
+typedef enum { ITEM_DEKU_STICK, ITEM_DEKU_NUT, ITEM_COUNT } PlayerItem;
+
+// An attack reaching Link: player_hit.
+typedef struct {
+    int damage;         // health units (16 = one heart)
+    float x, z;         // where it comes from (the attacker's position)
+    int knockback;      // 0 none, 1 small, 2 large (PLAYER_KNOCKBACK_*)
+    float knockback_speed, knockback_vel_y;
+    int blockable;      // bounces off the shield if it hits it
+} PlayerHit;
+
+enum { PLAYER_HIT_IGNORED, PLAYER_HIT_BLOCKED, PLAYER_HIT_DAMAGED };
 
 typedef enum {
     POSE_WAIT, POSE_MOVE, POSE_PARALLEL, POSE_CLIP,
@@ -110,6 +141,32 @@ typedef struct {
     float zshield_frame;
     s16 upper_rot[3];   // upper body rotation (Player::upperLimbRot): shield aiming
 
+    // Health (gSaveContext health: 16 per heart).
+    int health, health_capacity;
+    int invincibility;  // invincibilityTimer: > 0 intangible, < 0 invulnerable (20 Hz frames)
+    int flicker;        // damageFlickerAnimCounter
+    int hit_phase;      // knockdown: 0 flying, 1 lying, 2 getting up
+    int shield_hit_upper;   // the bounce hit the upper-body guard (Z-targeting)
+    int dead_done;      // the death animation has finished (game over)
+
+    // Swimming.
+    SwimMode swim;
+    int swim_phase;     // diving: actionVar1
+    float swim_depth;   // depth when the ascent began (actionVar2)
+    float depth;        // depthInWater: water surface above the feet (0 when dry)
+    int in_water;       // a water box is above the feet
+    s16 swim_pitch;     // unk_6C2: body pitch while diving
+    int swim_ledge_timer;
+
+    // Items.
+    PlayerItem item;    // on the X button
+    int ammo[ITEM_COUNT];
+    int stick_held;     // a Deku Stick in hand (PLAYER_IA_DEKU_STICK)
+    int nut_thrown;     // the throw has released the nut
+    int throw_request;  // set when the nut leaves the hand: projectile spawn (consumed by the caller)
+    float throw_pos[3];
+    int stick_broke;    // set when the stick breaks (consumed by the caller)
+
     // Pose output.
     PoseKind pose_kind;
     int pose_clip;      // clip shown when pose_kind == POSE_CLIP (for crossfades)
@@ -125,7 +182,15 @@ typedef struct {
 
 void player_init(Player *p, float x, float y, float z, s16 yaw);
 
+// Deliver an attack. Returns PLAYER_HIT_IGNORED (invincible or dead),
+// PLAYER_HIT_BLOCKED (it bounced off the shield) or PLAYER_HIT_DAMAGED.
+int player_hit(Player *p, const PlayerHit *hit);
+
+// Red glow strength (0-31) for the damage flicker this frame.
+int player_damage_tint(const Player *p);
+
 // One 60 Hz step. cam_yaw: camera facing (for camera-relative input).
+// Buttons: A, B, R, Y, L as before; X uses the item, SELECT changes it.
 // has_scene: collide with the converted scene; otherwise stay on the flat
 // test terrain within +-limit.
 void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit);

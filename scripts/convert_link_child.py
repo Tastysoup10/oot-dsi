@@ -93,13 +93,34 @@ DEFAULT_ANIMS = (
     # the side run's left/right pair with the sword or shield in hand
     # (PLAYER_ANIMGROUP_side_walkL / R for PLAYER_ANIMTYPE_1 and _2)
     "link_anchor_side_walkL", "link_anchor_side_walkR",
+    # taking damage (D_808544B0: small and large hits, from the front and
+    # behind, normal and locked onto an enemy), knockdowns, and dying
+    "link_normal_front_shit", "link_normal_front_shitR", "link_normal_back_shit", "link_normal_back_shitR",
+    "link_normal_front_hit", "link_anchor_front_hitR", "link_normal_back_hit", "link_anchor_back_hitR",
+    "link_normal_front_downA", "link_normal_back_downA", "link_normal_front_downB", "link_normal_back_downB",
+    "link_normal_front_down_wake", "link_normal_back_down_wake", "link_derth_rebirth",
+    # an attack bouncing off the Deku Shield (D_808543C4 standing, D_808543B4
+    # / D_808543BC upper-body while Z-targeting)
+    "link_normal_defense_hit", "link_anchor_defense_hit",
+    # the jump attack (PLAYER_MWA_JUMPSLASH_START / _FINISH)
+    "link_fighter_Lpower_jump_kiru", "link_fighter_Lpower_jump_kiru_hit", "link_fighter_power_jump_kiru_end",
+    # swimming
+    "link_swimer_swim_wait", "link_swimer_swim", "link_swimer_wait2swim_wait", "link_swimer_land2swim_wait",
+    "link_swimer_swim_deep_start", "link_swimer_swim_deep_end", "link_swimer_swim_15step_up",
+    "link_swimer_swim_hit", "link_swimer_swim_down",
+    # holding a Deku Stick (PLAYER_MODELGROUP_10 uses PLAYER_ANIMTYPE_3)
+    "link_fighter_wait_long", "link_fighter_walk_long", "link_fighter_run_long",
+    "link_fighter_side_walk_long", "link_fighter_side_walkL_long", "link_fighter_side_walkR_long",
+    # throwing a Deku Nut (func_8083C61C)
+    "link_normal_light_bom", "link_normal_light_bom_end",
 )
 
 # Display groups (LinkBatch.group): the DS draws group 0 always and chooses
 # one display list per hand and for the back, as Player does by swapping limb
 # display lists (sPlayerDListGroups).
 (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_LEFT_FIST_SWORD, GROUP_BACK_SWORD, GROUP_BACK_EMPTY,
- GROUP_RIGHT_HAND, GROUP_RIGHT_FIST_SHIELD, GROUP_BACK_SHIELD_SWORD) = range(8)
+ GROUP_RIGHT_HAND, GROUP_RIGHT_FIST_SHIELD, GROUP_BACK_SHIELD_SWORD,
+ GROUP_LEFT_FIST_STICK, GROUP_RIGHT_FIST) = range(10)
 LIMB_GROUPS = {"gLinkChildLeftHandLimb": GROUP_LEFT_HAND, "gLinkChildBackLimb": GROUP_BACK_SWORD,
                "gLinkChildRightHandLimb": GROUP_RIGHT_HAND}
 EXTRA_DLS = [  # (limb, display list, group)
@@ -110,6 +131,18 @@ EXTRA_DLS = [  # (limb, display list, group)
     # back over the sheathed sword (PLAYER_MODELTYPE_BACK_SHIELD_SWORD_IN_SHEATH)
     ("gLinkChildRightHandLimb", "gLinkChildRightFistAndDekuShield%sDL", GROUP_RIGHT_FIST_SHIELD),
     ("gLinkChildBackLimb", "gLinkChildBackDekuShieldKokiriSwordInSheath%sDL", GROUP_BACK_SHIELD_SWORD),
+    # holding a Deku Stick (PLAYER_MODELGROUP_10): both fists closed, the
+    # stick in the left one
+    ("gLinkChildLeftHandLimb", "gLinkChildLeftFist%sDL", GROUP_LEFT_FIST_STICK),
+    ("gLinkChildRightHandLimb", "gLinkChildRightHandClosed%sDL", GROUP_RIGHT_FIST),
+]
+# Display lists Player_PostLimbDrawGameplay draws on a limb with an extra
+# transform: (limb, display list, group, translation, rotation x/y/z).
+# The Deku Stick: Matrix_Translate(-428.26, 267.2, -33.82) then
+# Matrix_RotateZYX(-0x8000, 0, 0x4000) (the full-length, unbroken stick).
+ATTACHED_DLS = [
+    ("gLinkChildLeftHandLimb", "gLinkChildLinkDekuStickDL", GROUP_LEFT_FIST_STICK,
+     (-428.26, 267.2, -33.82), (-0x8000, 0, 0x4000)),
 ]
 # Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
 # scales the root translation by 0.64 so his feet reach the ground.
@@ -372,6 +405,17 @@ class Converter:
                 src = self.vertices(arr)
                 for k in range(n):
                     x, y, z, s, t, a, b, c, al = src[start + k]
+                    if state.get("xform"):
+                        # An attached display list: bake its transform into
+                        # the vertices (and lit normals) of the limb it hangs on.
+                        m = state["xform"]
+                        x, y, z = (int(round(m[r][0] * x + m[r][1] * y + m[r][2] * z + m[r][3]))
+                                   for r in range(3))
+                        if state["lit"]:
+                            n = [s8(a), s8(b), s8(c)]
+                            a, b, c = (max(-128, min(127, int(round(m[r][0] * n[0] + m[r][1] * n[1]
+                                                                    + m[r][2] * n[2])))) & 0xFF
+                                       for r in range(3))
                     # The RSP scales texture coordinates by gsSPTexture at load time.
                     buf[v0 + k] = {"pos": (x, y, z), "s": s * state["scale_s"] / 65536.0,
                                    "t": t * state["scale_t"] / 65536.0, "nrm": (a, b, c),
@@ -531,6 +575,14 @@ def build(root, lod):
                  "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0}
         conv.group = group
         conv.run_dl(dl_pattern % ("Near" if lod == "near" else "Far"), by_name[limb_name]["mtx"], state)
+    for limb_name, dl, group, pos, rot in ATTACHED_DLS:
+        state = {"tex": None, "tex_on": False, "combine": combine_mode(["G_CC_SHADE"]),
+                 "prim": (255, 255, 255), "env": DEFAULT_ENV, "lit": True, "texgen": False,
+                 "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_CLAMP", "cmt": "G_TX_CLAMP",
+                 "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "face_slot": 0,
+                 "xform": mat_translate_rotate_zyx(pos, rot)}
+        conv.group = group
+        conv.run_dl(dl, by_name[limb_name]["mtx"], state)
     conv.group = GROUP_ALWAYS
     for _, verts, _g in conv.tris:
         for v in verts:

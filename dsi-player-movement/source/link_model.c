@@ -13,6 +13,11 @@
 
 static u8 ambient_r = 128, ambient_g = 128, ambient_b = 128;
 
+static int damage_tint;
+static s16 root_pitch_next;
+void link_model_set_root_pitch(s16 pitch) { root_pitch_next = pitch; }
+void link_model_set_damage_tint(int red) { damage_tint = red < 0 ? 0 : red > 31 ? 31 : red; }
+
 void link_model_set_ambient(u8 r, u8 g, u8 b)
 {
     ambient_r = r;
@@ -155,6 +160,7 @@ static inline int to_nds_angle(s16 a) { return a >> 1; }
 // slot so the skinned mesh can pick matrices per vertex afterwards.
 static int root_adjust = 1;
 static const s16 *upper_rot;
+static s16 root_pitch;
 
 static void build_limb_matrices(int limb, const s16 *pose)
 {
@@ -176,6 +182,12 @@ static void build_limb_matrices(int limb, const s16 *pose)
             glTranslatef32(pose[0], pose[1], pose[2]);
         else
             glTranslatef32(l->x, l->y, l->z);
+        if (limb == 0 && root_pitch) {
+            // Player_OverrideLimbDrawGameplayCommon: swimming down or up
+            // tilts the whole body about the root (unk_6C2).
+            glTranslatef32(0, (int)((cosLerp(to_nds_angle(root_pitch)) - 4096) * 200 >> 12), 0);
+            glRotateXi(to_nds_angle(root_pitch));
+        }
         const s16 *rot = &pose[3 + limb * 3];
         glRotateZi(to_nds_angle(rot[2]));
         glRotateYi(to_nds_angle(rot[1]));
@@ -211,6 +223,7 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 
     glPushMatrix();
     root_adjust = child_root_adjust;
     upper_rot = upper;
+    root_pitch = root_pitch_next;
     build_limb_matrices(0, pose);
 
     for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
@@ -234,6 +247,7 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 
             glMaterialf(GL_AMBIENT, RGB15((batch->r * ambient_r) >> 11, (batch->g * ambient_g) >> 11,
                                           (batch->b * ambient_b) >> 11));
             glMaterialf(GL_DIFFUSE, diffuse);
+            glMaterialf(GL_EMISSION, RGB15(damage_tint, 0, 0));
             glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1 | POLY_FOG);
         } else {
             glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FOG);
@@ -243,6 +257,7 @@ void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 
     }
 
     glBindTexture(0, 0);
+    glMaterialf(GL_EMISSION, 0);
     glPopMatrix(1);
 }
 

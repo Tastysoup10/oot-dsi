@@ -49,9 +49,14 @@ Everything below is native DS code (not emulation), tested on DSi hardware. Game
   - `convert_npcs.py`: the Kokiri, Mido and Saria, with their animations and placements
   - `convert_text.py`: the messages the characters and signs use
   - `convert_music.py`: Kokiri Forest's music, by running the game's sequence data through a reimplementation of its sequence player
+  - `convert_hud.py`: the life hearts, item icons and digits for the heads-up display
 - **The prototype** [`dsi-player-movement/`](dsi-player-movement/) contains:
   - OOT's player state machine: running, rolling, the sword, automatic jumps, ledges, ladders and vines
   - Z-targeting: lock-on with the reticle, target switching, side hops, the backflip, and strafing and back-running
+  - the Deku Shield, blocking attacks with it, and the jump attack
+  - health with the game's hearts, taking damage, knockdowns, fall damage, dying and coming back (test rocks stand in for enemies)
+  - swimming and diving in Kokiri Forest's stream
+  - the Deku Stick and Deku Nuts on the X button
   - OOT's `Camera_Normal1` camera and the `Camera_KeepOn1` lock-on camera, with camera collision
   - the townspeople, talking to them, and reading signs, with the game's text box
   - frustum culling, fog, texture scrolling and 60 fps rendering
@@ -59,4 +64,4 @@ Everything below is native DS code (not emulation), tested on DSi hardware. Game
 
 Its [README](dsi-player-movement/README.md) has the build steps and details. Without the generated headers, the prototype still builds with a placeholder rig and flat terrain, which is what CI builds.
 
-**Not done yet**: the shield and other items, enemies, Navi, sound effects, more music, and other areas. The prototype README has the [full list](dsi-player-movement/README.md#not-yet-implemented).
+**Not done yet**: the other items, enemies, Navi, sound effects, more music, and other areas. The prototype README has the [full list](dsi-player-movement/README.md#not-yet-implemented).

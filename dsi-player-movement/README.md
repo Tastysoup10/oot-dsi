@@ -11,17 +11,21 @@ The controls follow child Link's controls in Ocarina of Time:
 | D-pad | Move relative to the camera (8 directions; the D-pad counts as a full stick tilt, so Link runs) |
 | Y + D-pad | Walk (stands in for a partial stick tilt) |
 | A while moving | Roll |
-| A standing still, sword drawn | Put the sword away (after it has been out for 20 frames, as in the game) |
+| A standing still, sword or Deku Stick in hand | Put it away (after it has been out for 20 frames, as in the game) |
 | A facing a character or sign | Talk or read (the bottom screen shows "A: Speak" / "A: Check") |
 | A in a text box | Show the rest of the box, then go on; up/down and A pick a choice |
 | A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
-| B | Kokiri Sword slash; press again during the slash for the combo finisher |
+| B | Kokiri Sword slash; press again during the slash for the combo finisher. In the air (a jump or side hop) with the sword out: jump attack |
 | L (hold) | Z-target. With a character or sign in range, lock onto it: Link faces it, the camera keeps both in view, and a reticle marks it. With nothing in range: the camera stays behind Link, he keeps facing forward, strafes sideways and backpedals |
 | L (release and press again quickly) | Switch to the next target (the one under the arrow) |
 | L + A + left/right | Side hop |
 | L + A + down | Backflip |
-| L + A (no direction or forward) | Roll |
+| L + A (no direction or forward) | Jump attack with the sword or a Deku Stick in hand (outdoors); otherwise roll |
 | R (hold) | Deku Shield. Standing (nothing Z-targeted): Link stops and guards; the D-pad tilts the shield, and B stabs from behind it if the sword is drawn. While Z-targeting: he guards with his upper body and keeps strafing |
+| X | Use the item on X: take out the Deku Stick (then X swings it, B swaps it for the sword), or throw a Deku Nut |
+| SELECT | Put the other item on X (Deku Stick / Deku Nuts) |
+| A in deep water | Dive (hold A to swim further down) |
+| Touch screen | Test: throw a rock at Link from the direction touched (top of the screen = beyond Link) |
 | L (tap) | Centre the camera behind Link |
 | START | Exit |
 
@@ -29,7 +33,7 @@ There is no jump button, as in the original. In Kokiri Forest (when the scene ha
 - jumps automatically when he runs off a ledge, and falls and lands when he walks off one
 - lands in a roll after a drop of more than 80 units if the D-pad is held forward, and otherwise plays the full landing, as `Player_Action_8084411C` does
 - lands from a running jump with `run_jump_end` if he hasn't fallen below where he took off (jumping a gap onto ground at the same height or higher)
-- after a fall of 400 units or more without rolling, stops the landing at frame 8 and is stuck there, shaking, for 10 game frames (20 from 800 up) before getting up (`fallDamageStunTimer`). There is no health yet, so it does no damage
+- after a fall of 400 units or more without rolling, takes half a heart of damage (a whole heart from 800 up), stops the landing at frame 8 and is stuck there, shaking, for 10 game frames (20 from 800 up) before getting up (`func_80843E64`, `fallDamageStunTimer`)
 - hops up ledges 18–27 units high, and pulls himself up ledges up to 71 units high
 - climbs ladders and vines: push into one to grab it, then D-pad up/down (and left/right on vines), and climb off at the top or bottom
 - voids out (returns to the entrance) if he falls out of the map
@@ -197,7 +201,6 @@ Circling a friendly character drifts outwards, and the lock-on is released after
 Not yet:
 - enemies (hostile lock-on and its camera)
 - Navi
-- the jump attack
 - the lock-on sounds
 
 ## The Deku Shield
@@ -208,7 +211,42 @@ Child Link carries the Deku Shield as in the game, using `gPlayerModelTypes` and
 - **Shield stab**: B while guarding with the sword drawn plays `link_normal_defense_kiru` (`func_808428D8`). The guard then resumes.
 - **While Z-targeting** (`func_80834758`): R raises the shield on the upper body only, so Link keeps side-walking, side-running and back-running. The pose is `link_anchor_waitR2defense` or `waitL2defense`, held on its last frame and copied onto the upper-body limbs (`sUpperBodyLimbCopyMap`). Standing still, it is copied onto the whole body. Releasing R plays it backwards. There is no sword slash while guarding.
 
-Not yet: blocking and deflecting attacks (there are no enemies), the shield sounds, and losing the Deku Shield to fire. Link starts with the shield equipped. Set `has_shield = 0` in `player_init` to play without it.
+Attacks that reach the shield from in front of it bounce off (see Health and damage). Not yet: the shield sounds, and losing the Deku Shield to fire. Link starts with the shield equipped. Set `has_shield = 0` in `player_init` to play without it.
+
+## Health and damage
+
+Link has three hearts (16 health units each, as `gSaveContext`). They are drawn on the top screen as hardware sprites with the game's heart textures and colours (`Interface_DrawLifeMeter`), with quarter, half and three-quarter hearts. There are no enemies yet, so attacks come from **test rocks**: touch the bottom screen and a rock flies at Link from that direction at an Octorok rock's speed, doing half a heart of damage. Hits follow `func_808382DC` and `func_80837C0C`:
+- **Blocking**: if Link is guarding (standing, recoiling from a block, or with the upper-body guard while Z-targeting) and the attack reaches the side the shield faces, it bounces off. Link is pushed back (speed -18) and plays `link_normal_defense_hit`, or `link_anchor_defense_hit` on his upper body. The rock flies back the way it came.
+- **Getting hurt**: health goes down and Link is intangible for 20 game frames, glowing red in the game's flicker rhythm. Running faster than 4 he only takes the damage. Otherwise he flinches (`D_808544B0`, front or back, small hits below 5 damage and large ones that throw him back at speed 23). In the air, hanging or climbing he is knocked down instead: `downA`, landing, `downB`, then getting up. He keeps facing the way he faced (the game's idle sets yaw from the facing).
+- **Dying**: at 0 health Link collapses with `link_derth_rebirth` (stopping at frame 84), or sinks with `swim_down` in water. The screen fades and he comes back at the entrance with full health, as after a Game Over. Health and items carry over between scenes.
+
+## Jump attack
+
+`Player_ActionHandler_10` and `func_8083BA90`: with a weapon in hand (the sword or a Deku Stick), A while Z-targeting with the D-pad released or forward leaps forward (speed 5, upward 5, gravity -1.2) with `link_fighter_Lpower_jump_kiru`, steered a little in the air. On landing he brings it down (`Lpower_jump_kiru_hit`, then `power_jump_kiru_end`). B in the air during a jump or side hop (not the backflip) also starts it, more gently (`func_8083BBA0`: speed 3, upward 4.5). It needs the outdoors, as in the game.
+
+## Swimming
+
+The scene converter now exports each scene's water boxes; Kokiri Forest has one, over the stream and pond. The swimming follows `func_8083D53C` and the swim actions with child Link's depths:
+- deeper than 32 below the surface, Link swims (`wait2swim_wait` or `land2swim_wait`, then treading water); shallower than 22 he stands up again
+- buoyancy (`func_8084B000`) holds him about 29.6 deep
+- speed only builds during the stroke, frames 10-20 of the cycle (`func_8084AEEC`), up to 4.4; A or B kick harder
+- A dives (`swim_deep_start`), and holding A swims further down to 120. He then floats, swims back up at a pitch, and breaks the surface (`swim_deep_end`). The body pitch (`unk_6C2`) tilts the whole model about the root, as the game does
+- he climbs out onto ledges up to 50 above him with `swim_15step_up`
+- hit in the water he plays `swim_hit`
+
+Kokiri Forest's water is only about 48 deep at most, so dives are short.
+
+## Items
+
+The X button stands in for a C button, and SELECT changes its item. The item and its count are drawn on the top screen with the game's icon, C-button background and digits.
+- **Deku Stick** (10): X takes it out. Link then uses the "long weapon" stance, walk, run and side steps (`PLAYER_ANIMTYPE_3`), with the stick in his closed left fist; the converter attaches the stick with the transform `Player_PostLimbDrawGameplay` uses. X swings it (always the forward slash, combo included), B swaps it for the sword, A puts it away. A swing that reaches a wall breaks it, using one up (`func_80842AC4`).
+- **Deku Nuts** (20): X throws one outdoors (`func_8083C61C`, `link_normal_light_bom`; the nut leaves his hand on frame 3). It flies in an arc and bursts in a flash when it hits the ground or a wall. The nut's flight is an approximation: the decompilation checkout this was written against does not include `EnArrow`, which flies it.
+
+Generate the HUD textures from the repository root:
+
+`python scripts/convert_hud.py`
+
+This writes `source/hud_model.h` (gitignored). Without it the HUD is not drawn and the thrown nut is a plain shape.
 
 ## Optional: talking and signs
 
@@ -264,7 +302,7 @@ Not reproduced yet: vibrato, reverb, portamento, drums (Kokiri Forest uses none)
 
 ## Performance
 
-The DS ARM9 has no FPU, so CPU time matters. Measured in melonDS in DS mode (67 MHz) in Kokiri Forest, one frame takes about 5 ms against a 16.7 ms budget:
+The DS ARM9 has no FPU, so CPU time matters. Measured in melonDS 1.1 in DS mode (67 MHz) in Kokiri Forest at the spawn point, one frame takes about 12-16 ms against a 16.7 ms budget (the previous commit measured the same, so the 5 ms recorded here earlier no longer holds), and with the camera close to Link it can exceed the budget and drop to 30 fps. DSi mode doubles the CPU clock:
 - Every scene and Link batch is pre-built at startup as a packed geometry-command list (`source/gxlist.h`): texture coordinates, colours or normals, vertices, and Link's per-vertex matrix restores. Each list is drawn with one `glCallList` DMA instead of thousands of register writes from C.
 - The bottom-screen text is printed once. Its status lines are refreshed every 6 frames with integer formatting.
 - Simulation runs in fixed 60 Hz steps. If a frame ever overruns, extra steps catch up, so speed, turning and animation don't slow down with the frame rate.
@@ -277,6 +315,10 @@ The first status line shows DS/DSi mode, CPU time per frame, fps, and the number
 - the default script stands, runs up, runs right, then stands
 - `AUTOPLAY_TEST=2` climbs the ladder to Link's house, slashes twice, then Z-target strafes
 - `AUTOPLAY_TEST=3` slashes and does the combo every 2 s
+- `AUTOPLAY_TEST=4` guards with the Deku Shield, aims it, stabs, then guards while Z-targeting
+- `AUTOPLAY_TEST=5` test rocks: a hit, a block, a hit from behind, a jump attack, a block while Z-targeting, then hits until Link dies and comes back
+- `AUTOPLAY_TEST=6` walks into the stream, swims, dives, and climbs out on the far bank
+- `AUTOPLAY_TEST=7` takes out a Deku Stick, swings it, puts it away, then throws two Deku Nuts
 
 ## Build and test
 
@@ -284,11 +326,11 @@ The GitHub Actions workflow builds this alongside the earlier graphics prototype
 
 A successful CI build confirms compilation only, because CI has no game data: it builds the placeholder rig and flat terrain, without music. Build locally with the generated headers to get Link, Kokiri Forest and the music.
 
-Tested on DSi hardware with the generated headers: the controls, camera and camera collision, Link's model, textures, face and animations, Kokiri Forest with culling, fog, water and props, the buildings, ledges and ladders, the sword, the townspeople and dialogue, Z-targeting, and the music.
+Tested on DSi hardware with the generated headers: the controls, camera and camera collision, Link's model, textures, face and animations, Kokiri Forest with culling, fog, water and props, the buildings, ledges and ladders, the sword, the townspeople and dialogue, Z-targeting, the music, health and damage, blocking, the jump attack, swimming, and the Deku Stick and Deku Nuts.
 
 ## Not yet implemented
 
-- Player: blocking attacks with the shield, the jump attack, items, swimming, taking damage and health
+- Player: the other items (slingshot, boomerang, bombs, ocarina...), lighting a Deku Stick, the spin attack, magic, and sound effects for all of the above
 - Enemies, and the hostile lock-on and battle camera
 - Navi, and the lock-on and other sound effects
 - The skybox, cuttable grass and bushes, and room loading/unloading

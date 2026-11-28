@@ -19,6 +19,8 @@
 #include "npc.h"
 #include "text.h"
 #include "attention.h"
+#include "hud.h"
+#include "projectile.h"
 
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
@@ -120,6 +122,8 @@ static void draw_placeholder(const Player *p)
 
 static void draw_link(const Player *p)
 {
+    link_model_set_damage_tint(player_damage_tint(p));
+    link_model_set_root_pitch(p->swim_pitch);
     glPushMatrix();
     glTranslatef(p->x * OOT_TO_DS, (p->y + p->y_visual) * OOT_TO_DS, p->z * OOT_TO_DS);
     glRotateYi(p->shape_yaw >> 1); // libnds uses 32768 units per circle
@@ -149,11 +153,15 @@ static void set_projection(void)
 
 static int arrival_walk;    // 60 Hz steps of walking in left
 static Attention attention; // Z-targeting
+static int current_spawn;   // where Link last entered the current scene
 
 // Put Link at spawn `spawn` of the current scene and reset the camera, lights,
-// fog and projection for it.
-static void place_player(Player *player, OotCamera *cam, int spawn)
+// fog and projection for it. Health and items carry over; after dying
+// (`revive`) Link comes back with full health, as after a Game Over.
+static void place_player(Player *player, OotCamera *cam, int spawn, int revive)
 {
+    const Player keep = *player;
+    current_spawn = spawn;
     float sx = 0.0f, sy = 0.0f, sz = 100.0f;
     s16 syaw = (s16)0x8000;                  // facing away from the camera
     int mode = 13;
@@ -173,6 +181,13 @@ static void place_player(Player *player, OotCamera *cam, int spawn)
     }
     set_projection();
     player_init(player, sx, sy, sz, syaw);
+    if (keep.health_capacity > 0) {
+        player->health_capacity = keep.health_capacity;
+        player->health = revive ? keep.health_capacity : keep.health;
+        for (int i = 0; i < ITEM_COUNT; i++) player->ammo[i] = keep.ammo[i];
+        player->item = keep.item;
+    }
+    projectiles_reset();
     oot_camera_init(cam, player->x, player->y, player->z, player->shape_yaw);
     attention_reset(&attention);
     arrival_walk = (mode == 14 || mode == 15 || (mode >= 8 && mode <= 12)) ? ARRIVAL_WALK_STEPS : 0;
@@ -186,10 +201,34 @@ static void place_player(Player *player, OotCamera *cam, int spawn)
 //   make DEFINES=-DAUTOPLAY_TEST=3   slash and combo every 2 s
 //   make DEFINES=-DAUTOPLAY_TEST=4   Deku Shield: guard and aim it, slash, guard and
 //                                     stab, then Z-target and side-walk behind it
+//   make DEFINES=-DAUTOPLAY_TEST=5   damage: test rocks from the front, blocked by the
+//                                     shield, from behind, a jump attack, a block while
+//                                     Z-targeting, then rocks until Link dies and revives
+//   make DEFINES=-DAUTOPLAY_TEST=6   (Kokiri Forest) walk into the stream, swim, dive,
+//                                     swim across and climb out on the far bank
+//   make DEFINES=-DAUTOPLAY_TEST=7   items: take out a Deku Stick, swing it, put it away,
+//                                     then throw Deku Nuts
 static void autoplay(int frame, u16 *held, u16 *down)
 {
     *down = 0;
-#if AUTOPLAY_TEST == 2
+#if AUTOPLAY_TEST == 5
+    *held = 0;
+    if (frame >= 150 && frame < 330) *held = KEY_R;             // guard
+    if (frame == 450) *down = KEY_B;                            // draw the sword
+    if (frame >= 540 && frame < 640) *held = KEY_L;             // Z-target...
+    if (frame == 540 || frame == 700) *down = KEY_L;
+    if (frame == 560) *down = KEY_A;                            // ...jump attack
+    if (frame >= 700 && frame < 800) *held = KEY_L | (frame >= 715 ? KEY_R : 0);
+#elif AUTOPLAY_TEST == 6
+    *held = frame >= 60 && frame < 700 ? KEY_UP : 0;
+    if (frame == 200) *down = KEY_A;                            // dive
+#elif AUTOPLAY_TEST == 7
+    *held = 0;
+    if (frame == 60 || frame == 120 || frame == 134) *down = KEY_X;   // take out, swing, combo
+    if (frame == 240) *down = KEY_A;                            // put it away
+    if (frame == 300) *down = KEY_SELECT;                       // Deku Nuts
+    if (frame == 360 || frame == 480) *down = KEY_X;            // throw
+#elif AUTOPLAY_TEST == 2
     *held = frame <= 560 ? KEY_UP : (frame >= 700 && frame < 800) ? (KEY_L | KEY_LEFT) : 0;
     if (frame == 600 || frame == 615) *down = KEY_B;
 #elif AUTOPLAY_TEST == 4
@@ -238,17 +277,27 @@ int main(void)
 
     const int use_link = link_model_available();
     const int use_scene = scene_available();
-    Player player;
+    hud_init();
+    projectiles_init();
+    Player player = { 0 };
     OotCamera cam;
-    place_player(&player, &cam, 0);
+    place_player(&player, &cam, 0, 0);
 #if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 2
     if (use_scene) {   // facing Link's house ladder
         player_init(&player, -29.0f, -80.0f, 964.0f, 0);
         oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
     }
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 6
+    if (use_scene) {   // on the bank of the stream, facing across it (+x)
+        float fy = 0.0f;
+        scene_floor_height(950.0f, -108.0f, 100.0f, &fy);
+        player_init(&player, 950.0f, fy, -108.0f, 0x4000);
+        oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    }
 #endif
     int fade = 0;                 // > 0: fading out to a new scene, < 0: fading in
     int next_scene = 0, next_spawn = 0;
+    int reviving = 0;             // the fade is a Game Over: come back at the entrance
     int exit_armed = 0;           // exits work once Link has stood off them
     int talk_hint = 0;            // 1: A speaks, 2: A reads a sign
     if (music_available())
@@ -274,11 +323,14 @@ int main(void)
     printf("B: sword (press again: combo)\n");
     printf("L: Z-target  L+A+dir: side hop\n");
     printf("R: shield (D-pad aims, B stabs)\n");
-    printf("START: exit\n");
+    printf("L+A: jump attack (sword out)\n");
+    printf("X: item  SELECT: change item\n");
+    printf("Touch: test rock  START: exit\n");
     int frame_counter = 0;
 
     while (1) {
         swiWaitForVBlank();
+        hud_flush();
         const u32 now = cpuGetTiming();
         frame_us = timerTicks2usec(now - frame_start);
         frame_start = now;
@@ -288,8 +340,27 @@ int main(void)
 #ifdef AUTOPLAY_TEST
         static int autoplay_frame;
         autoplay(++autoplay_frame, &held, &down);
+#if AUTOPLAY_TEST == 5
+        // Test rocks: 0 = from the far side of Link (his front), 0x8000 = behind.
+        switch (autoplay_frame) {
+        case 60: case 200: case 740: case 850: case 940: case 1030: case 1120: case 1210: case 1300:
+            projectile_test_rock(&player, oot_camera_input_yaw(&cam), 0);
+            break;
+        case 380:   // from behind, to Link's left
+            projectile_test_rock(&player, oot_camera_input_yaw(&cam), (s16)0x6000);
+            break;
+        }
+#endif
 #endif
         if (held & KEY_START) break;
+        // Touching the bottom screen throws a test rock at Link from that
+        // direction (the top of the screen is the far side of Link).
+        if ((down & KEY_TOUCH) && fade == 0 && !text_active() && player.state != PS_DEAD) {
+            touchPosition t;
+            touchRead(&t);
+            const s16 dir = (s16)(atan2f(-(float)(t.px - 128), (float)(96 - t.py)) * (32768.0f / 3.14159265f));
+            projectile_test_rock(&player, oot_camera_input_yaw(&cam), dir);
+        }
 
         // Fixed 60 Hz simulation steps: if the last frame took longer than one
         // vblank, catch up so speed, turning and animation stay correct.
@@ -361,6 +432,11 @@ int main(void)
             player.indoors = scene_is_prerendered();
             player_update(&player, input_yaw, held, i == 0 ? down : 0,
                           use_scene, HALF_TERRAIN_OOT - 20.0f);
+            if (player.throw_request) {
+                projectile_throw_nut(player.throw_pos, player.shape_yaw);
+                player.throw_request = 0;
+            }
+            projectiles_update(&player, use_scene);
             // OOT's camera runs once per 20 Hz game frame. Locked on, it keeps
             // Link and the target in view; Z with nothing targeted keeps it
             // behind Link.
@@ -380,6 +456,13 @@ int main(void)
         // Exits (Player_HandleExitsAndVoids): the floor under Link or a wall
         // he touches leads to another scene. An exit only works once Link has
         // been off it, so arriving next to one does not send him straight back.
+        if (player.dead_done && fade == 0) {
+            // Game Over: fade out and come back at the entrance.
+            fade = FADE_FRAMES * 2;
+            next_scene = scene_current();
+            next_spawn = current_spawn;
+            reviving = 1;
+        }
         if (use_scene && fade == 0) {
             int ts, tsp;
             if (!scene_exit_at(player.x, player.y, player.z, 15.0f, 22.0f, &ts, &tsp))
@@ -392,15 +475,18 @@ int main(void)
         }
         if (fade > 0 && --fade == 0) {
             // Black: load the next scene and place Link at its spawn.
-            if (scene_load(next_scene))
-                place_player(&player, &cam, next_spawn);
+            if (reviving || scene_load(next_scene))
+                place_player(&player, &cam, next_spawn, reviving);
+            reviving = 0;
             exit_armed = 0;
             fade = -FADE_FRAMES;
         } else if (fade < 0) {
             fade++;
         }
-        setBrightness(1, fade > 0 ? -16 * (FADE_FRAMES - fade) / FADE_FRAMES
-                       : fade < 0 ? -16 * -fade / FADE_FRAMES : 0);
+        // Fades go to black; a bursting Deku Nut flashes the screen white.
+        const int fade_len = reviving ? FADE_FRAMES * 2 : FADE_FRAMES;
+        setBrightness(1, fade > 0 ? -16 * (fade_len - fade) / fade_len
+                       : fade < 0 ? -16 * -fade / FADE_FRAMES : projectiles_flash());
         music_update(steps);
         npc_update(steps);
         const u32 t_update = cpuGetTiming();
@@ -410,24 +496,27 @@ int main(void)
             const int fps = (int)((1000000 + frame_us / 2) / (frame_us ? frame_us : 1));
             const int speed100 = (int)(player.speed * 100.0f);
 #define STATUS(row, ...) do { snprintf(line, sizeof(line), __VA_ARGS__); \
-                              printf("\x1b[%d;0H%-32s", row, line); } while (0)
-            STATUS(8, "%s CPU %d.%d ms %d fps x%d", isDSiMode() ? "DSi" : "DS",
+                              printf("\x1b[%d;0H%-32.32s", row, line); } while (0)
+            STATUS(11, "%s CPU %d.%d ms %d fps x%d", isDSiMode() ? "DSi" : "DS",
                    (int)(work_us / 1000), (int)(work_us / 100 % 10), fps, steps);
-            STATUS(9, "Speed %d.%02d  Facing %d", speed100 / 100, speed100 % 100,
+            STATUS(12, "Speed %d.%02d  Facing %d", speed100 / 100, speed100 % 100,
                    (int)((u16)player.shape_yaw * 360 / 65536));
             if (use_scene) {
-                STATUS(10, "%s pos %d %d %d", scene_name(), (int)player.x, (int)player.y, (int)player.z);
-                STATUS(11, "Tris sent %d  people %d/%d", sent, npc_drawn_count(), npc_active_count());
+                STATUS(13, "%s pos %d %d %d", scene_name(), (int)player.x, (int)player.y, (int)player.z);
+                STATUS(14, "Tris sent %d  people %d/%d", sent, npc_drawn_count(), npc_active_count());
             }
-            STATUS(12, "Polygons %d / 2048  %s", polygons,
+            STATUS(15, "Polygons %d / 2048  %s", polygons,
                    text_active() ? "[talking]" : talk_hint == 1 ? "A: Speak" : talk_hint == 2 ? "A: Check" : "");
-            STATUS(13, "Vertices %d / 6144", vertices);
+            STATUS(16, "Vertices %d / 6144", vertices);
             if (use_link)
-                STATUS(14, "%s: %s  music %d", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
+                STATUS(17, "%s: %s  music %d", textures_ok ? "Link" : "TEXTURE UPLOAD FAILED",
                        player_state_name(&player), music_voices_active());
             else
-                STATUS(14, "Placeholder: %s", player_state_name(&player));
-            STATUS(15, "ms x10 upd %d txt %d scn %d lnk %d", (int)(phase_us[0] / 100),
+                STATUS(17, "Placeholder: %s", player_state_name(&player));
+            STATUS(19, "HP %d/%d  %s x%d  %s", player.health, player.health_capacity,
+                   player.item == ITEM_DEKU_STICK ? "Stick" : "Nuts", player.ammo[player.item],
+                   player.in_water ? "in water" : "");
+            STATUS(18, "ms x10 upd %d txt %d scn %d lnk %d", (int)(phase_us[0] / 100),
                    (int)(phase_us[1] / 100), (int)(phase_us[2] / 100), (int)(phase_us[3] / 100));
 #undef STATUS
         }
@@ -466,6 +555,7 @@ int main(void)
             draw_link(&player);
         else
             draw_placeholder(&player);
+        projectiles_draw(eye, OOT_TO_DS);
         if (use_scene) {
             // Townspeople last, nearest first, while polygon RAM has room.
             float fx = at[0] - eye[0], fy = at[1] - eye[1], fz = at[2] - eye[2];
@@ -475,6 +565,7 @@ int main(void)
             attention_draw(&attention, eye, at, fovy, near_z);
         }
         text_draw_box();
+        hud_update(&player, fade == 0 && !player.dead_done);
         const u32 t_end = cpuGetTiming();
         work_us = timerTicks2usec(t_end - frame_start);
         phase_us[0] = timerTicks2usec(t_update - frame_start);

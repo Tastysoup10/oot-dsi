@@ -538,6 +538,32 @@ def parse_collision(scene_dir):
     return vtx, polys, count
 
 
+def parse_waterboxes(scene_dir):
+    """The scene's water boxes (WaterBox): x min, surface y, z min, x length,
+    z length. Disabled ones are dropped."""
+    files = sorted(scene_dir.glob("*_WaterBoxes.inc.c"))
+    if not files:
+        return []
+    text = read_inc(files[0])
+    pat = (NUM + r",\s*//\s*xMin\s*" + NUM + r",\s*//\s*ySurface\s*" + NUM + r",\s*//\s*zMin\s*" +
+           NUM + r",\s*//\s*xLength\s*" + NUM + r",\s*//\s*zLength\s*(WATERBOX_PROPERTIES\([^)]*\)|"
+           r"-?(?:0x[0-9A-Fa-f]+|\d+))")
+    found = list(re.finditer(pat, text))
+    if len(found) != len(re.findall(r"//\s*xMin", text)):
+        raise SystemExit("%s: could not parse every water box" % files[0])
+    boxes = []
+    for m in found:
+        g = m.groups()
+        props = g[5]
+        if props.startswith("WATERBOX"):
+            disabled = re.search(r"isDisabled\s*\*/\s*true", props) is not None
+        else:
+            disabled = bool(num(props) & (1 << 19))
+        if not disabled:
+            boxes.append(tuple(num(v) for v in g[:5]))
+    return boxes
+
+
 def rows(vals, per=24, fmt="%d"):
     return "\n".join("    " + ", ".join(fmt % x for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
 
@@ -662,12 +688,18 @@ static const SceneExit %sexits[%d] = {
     // target scene, spawn (-1: a scene that is not converted)
 %s
 };
+static const SceneWaterBox %swater[%d] = {
+    // x min, surface y, z min, x length, z length
+%s
+};
 """ % (k, sc["name"], len(polys), poly_total, pre, len(vtx), "\n".join("    {%d, %d, %d}," % v for v in vtx),
        pre, len(polys), "\n".join(pp), pre, len(starts), rows(starts), pre, max(1, len(flat)), rows(flat or [0]),
        pre, max(1, len(cyl)), "\n".join("    {%d, %d, %d, %d, %d}," % c for c in cyl) or "    {0, 0, 0, 0, 0},",
        pre, len(sc["spawns"]), "\n".join("    {%d, %d, %d, %d, %d}," % sp for sp in sc["spawns"]),
        pre, max(1, len(sc["exits"])),
-       "\n".join("    {%d, %d}, // %s" % e for e in sc["exits"]) or "    {-1, 0},")
+       "\n".join("    {%d, %d}, // %s" % e for e in sc["exits"]) or "    {-1, 0},",
+       pre, max(1, len(sc["water"])),
+       "\n".join("    {%d, %d, %d, %d, %d}," % w for w in sc["water"]) or "    {0, 0, 0, 0, 0},")
     stats = {"grid": (gw, gh), "entries": len(flat)}
     bg = sc.get("bg")
     if bg:
@@ -693,10 +725,11 @@ static const u32 %sbg_depth[%d] = {
     init = """    { .name = "%s", .prerendered = %d,
       .col = { %scol_vtx, %scol_polys, %sgrid_start, %sgrid_polys, %d, %d, %d, %d, %d, %scylinders, %d },
       .spawns = %sspawns, .spawn_count = %d, .exits = %sexits, .exit_count = %d,
+      .water = %swater, .water_count = %d,
       .ambient = {%d, %d, %d}, .light1_dir = {%d, %d, %d}, .light1_color = {%d, %d, %d},
       .light2_dir = {%d, %d, %d}, .light2_color = {%d, %d, %d}, .fog = {%d, %d, %d}%s },""" % (
         sc["name"], 1 if bg else 0, pre, pre, pre, pre, minx, minz, GRID_SHIFT, gw, gh, pre, len(cyl),
-        pre, len(sc["spawns"]), pre, len(sc["exits"]),
+        pre, len(sc["spawns"]), pre, len(sc["exits"]), pre, len(sc["water"]),
         *light["ambient"], *light["l1dir"], *light["l1col"], *light["l2dir"], *light["l2col"], *light["fog"], cam)
     return text, init, stats
 
@@ -942,7 +975,8 @@ def main():
         rooms = re.findall(r"ROM_FILE\((\w+)\)", read_inc(room_list))
         conv = SceneConverter(root, scene_dir)
         sc = {"name": name, "col": parse_collision(scene_dir), "spawns": parse_spawns(scene_dir),
-              "light": parse_light(scene_dir), "exits": parse_exits(scene_dir, folders), "cylinders": []}
+              "light": parse_light(scene_dir), "exits": parse_exits(scene_dir, folders), "cylinders": [],
+              "water": parse_waterboxes(scene_dir)}
         if is_prerendered(scene_dir):
             sc["bg"] = convert_prerendered(root, scene_dir, rooms)
             print("%s: pre-rendered, fixed camera fov %.2f, %d depth triangles cover %d%% of the screen, "

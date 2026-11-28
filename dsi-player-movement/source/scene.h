@@ -79,6 +79,11 @@ typedef struct {
     u16 cylinder_count;
 } SceneCollision;
 
+// WaterBox: an axis-aligned water volume with no bottom.
+typedef struct {
+    s16 x_min, y_surface, z_min, x_length, z_length;
+} SceneWaterBox;
+
 typedef struct {
     const char *name;
     u8 prerendered;
@@ -95,6 +100,8 @@ typedef struct {
     u8 fog[3];
     const u32 *bg_color, *bg_depth;    // pre-rendered: LZ77 rear-plane colour and depth
     float cam_eye[3], cam_at[3], cam_fovy;  // pre-rendered: fixed camera
+    const SceneWaterBox *water;
+    u8 water_count;
 } SceneDef;
 
 enum { SCENE_WALL_LADDER = 2, SCENE_WALL_VINES = 4 };
@@ -165,6 +172,10 @@ int scene_draw(float eye_x, float eye_y, float eye_z, float fwd_x, float fwd_y, 
 // Camera collision (Camera_BGCheck): if the line from at to eye hits solid
 // geometry, move eye in front of the hit. Returns 1 if it was moved.
 int scene_camera_clip(const float at[3], float eye[3]);
+
+// Water surface at (x, z) (WaterBox_GetSurfaceImpl: the first water box
+// containing the point). Returns 0 if there is no water there.
+int scene_water_surface(float x, float z, float *surface_y);
 
 // Highest floor at (x, z) whose height is <= y_top. Returns 0 if none.
 int scene_floor_height(float x, float z, float y_top, float *floor_y);
