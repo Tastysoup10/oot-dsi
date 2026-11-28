@@ -30,17 +30,29 @@ enum {
     LINK_ANIM_HOP_RIGHT, LINK_ANIM_HOP_RIGHT_END,
     LINK_ANIM_SIDE_WALK_FREE, LINK_ANIM_SIDE_RUN_L, LINK_ANIM_SIDE_RUN_R,
     LINK_ANIM_BACK_RUN, LINK_ANIM_BACK_BRAKE, LINK_ANIM_BACK_BRAKE_END,
+    LINK_ANIM_DEFENSE, LINK_ANIM_DEFENSE_WAIT, LINK_ANIM_DEFENSE_END, LINK_ANIM_DEFENSE_STAB,
+    LINK_ANIM_Z_DEFENSE_R, LINK_ANIM_Z_DEFENSE_L,
+    LINK_ANIM_RUN_JUMP_END,
+    LINK_ANIM_LANDING_WAIT, LINK_ANIM_JUMP_CLIMB_WAIT,
+    LINK_ANIM_SIDE_RUN_L_SWORD, LINK_ANIM_SIDE_RUN_R_SWORD,
     LINK_ANIM_COUNT
 };
 
 // Display groups (LinkBatch.group). Group 0 is always drawn; the others are
-// alternative limb display lists, as Player swaps them for the sword.
+// alternative limb display lists, as Player swaps them for the sword and
+// shield. Draw one left hand, one right hand and one back group.
 enum {
     LINK_GROUP_ALWAYS, LINK_GROUP_LEFT_HAND, LINK_GROUP_LEFT_FIST_SWORD,
-    LINK_GROUP_BACK_SWORD, LINK_GROUP_BACK_EMPTY
+    LINK_GROUP_BACK_SWORD,          // Kokiri Sword in its sheath
+    LINK_GROUP_BACK_EMPTY,          // empty sheath (sword drawn)
+    LINK_GROUP_RIGHT_HAND,          // open right hand
+    LINK_GROUP_RIGHT_FIST_SHIELD,   // Deku Shield held in the right fist
+    LINK_GROUP_BACK_SHIELD_SWORD,   // Deku Shield on the back over the sheathed sword
 };
-#define LINK_GROUPS_SHEATHED ((1 << LINK_GROUP_ALWAYS) | (1 << LINK_GROUP_LEFT_HAND) | (1 << LINK_GROUP_BACK_SWORD))
-#define LINK_GROUPS_SWORD_OUT ((1 << LINK_GROUP_ALWAYS) | (1 << LINK_GROUP_LEFT_FIST_SWORD) | (1 << LINK_GROUP_BACK_EMPTY))
+#define LINK_GROUP_BIT(g) (1u << LINK_GROUP_##g)
+
+// Limb indices (PLAYER_LIMB_* - 1).
+#define LINK_LIMB_UPPER 9           // first of the upper-body limbs (sUpperBodyLimbCopyMap)
 
 typedef struct {
     s16 x, y, z;        // joint position, model units (raw N64 values)
@@ -108,8 +120,10 @@ void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_
 // groups: bit mask of LINK_GROUP_* to draw. child_root_adjust: scale the root
 // translation by 0.64 (off for animations played with
 // ANIM_FLAG_DISABLE_CHILD_ROOT_ADJUSTMENT, such as climbing).
+// upper_rot: extra x, y, z rotation of the upper body (Player::upperLimbRot,
+// applied as Ry * Rx * Rz before the limb's own transform), or NULL.
 void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
-                     int child_root_adjust);
+                     int child_root_adjust, const s16 *upper_rot);
 
 // Face blinking as in Player_UpdateCommon / FaceChange_UpdateBlinking(20, 80, 6).
 typedef struct {

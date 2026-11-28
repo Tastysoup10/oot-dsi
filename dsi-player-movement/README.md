@@ -11,6 +11,7 @@ The controls follow child Link's controls in Ocarina of Time:
 | D-pad | Move relative to the camera (8 directions; the D-pad counts as a full stick tilt, so Link runs) |
 | Y + D-pad | Walk (stands in for a partial stick tilt) |
 | A while moving | Roll |
+| A standing still, sword drawn | Put the sword away (after it has been out for 20 frames, as in the game) |
 | A facing a character or sign | Talk or read (the bottom screen shows "A: Speak" / "A: Check") |
 | A in a text box | Show the rest of the box, then go on; up/down and A pick a choice |
 | A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
@@ -20,11 +21,15 @@ The controls follow child Link's controls in Ocarina of Time:
 | L + A + left/right | Side hop |
 | L + A + down | Backflip |
 | L + A (no direction or forward) | Roll |
+| R (hold) | Deku Shield. Standing (nothing Z-targeted): Link stops and guards; the D-pad tilts the shield, and B stabs from behind it if the sword is drawn. While Z-targeting: he guards with his upper body and keeps strafing |
 | L (tap) | Centre the camera behind Link |
 | START | Exit |
 
 There is no jump button, as in the original. In Kokiri Forest (when the scene has been generated), Link also:
 - jumps automatically when he runs off a ledge, and falls and lands when he walks off one
+- lands in a roll after a drop of more than 80 units if the D-pad is held forward, and otherwise plays the full landing, as `Player_Action_8084411C` does
+- lands from a running jump with `run_jump_end` if he hasn't fallen below where he took off (jumping a gap onto ground at the same height or higher)
+- after a fall of 400 units or more without rolling, stops the landing at frame 8 and is stuck there, shaking, for 10 game frames (20 from 800 up) before getting up (`fallDamageStunTimer`). There is no health yet, so it does no damage
 - hops up ledges 18–27 units high, and pulls himself up ledges up to 71 units high
 - climbs ladders and vines: push into one to grab it, then D-pad up/down (and left/right on vines), and climb off at the top or bottom
 - voids out (returns to the entrance) if he falls out of the map
@@ -32,15 +37,17 @@ There is no jump button, as in the original. In Kokiri Forest (when the scene ha
 Values come from the decompilation's `z_player.c`, `z_player_lib.c` and child Link's `sAgeProperties`, converted from OOT's 20 Hz logic to 60 Hz. Link's animations advance 1.5 frames per 20 Hz frame at play speed 1, as `LinkAnimation_Update` does (`R_UPDATE_RATE * 0.5`):
 - ground movement: speed curve and 5.5 cap, acceleration, turning, braking, walk/run blending, and the roll
 - automatic jump: drop over 20, speed over 3, vertical speed 7.5 at a full run, gravity -1
-- ledge heights: hop below 27, `100step_up` below 39, `150step_up` below 47, and the jump-grab from there up to 71
+- ledge heights: hop below 27, `100step_up` below 39, `150step_up` below 47, and the jump-grab from there up to 71. For the jump-grab Link crouches and jumps (`250jump_start`), catches the ledge on the way down, hangs, and climbs up when the D-pad is pressed; A lets go
+- jumping: the jump animations play at 2/3 speed (`PLAYER_ANIM_ADJUSTED_SPEED`) and hold until Link falls below where he took off or touches a wall; falling uses the landing's first frame, as the game does
 - ladders: 15-unit rungs, and the child ladder animations with their root motion
 - the sword: the forward slash and the combo from `D_80854190`
+- the Deku Shield: `Player_ActionHandler_11` and `Player_Action_80843188` (standing guard, aiming and the stab), and `func_80834758` (the upper-body guard while Z-targeting)
 
-The code is in `source/player.c`. Some parts are approximations and are marked in the code: sheathing after 3 seconds, the jump-grab shown as a pull-up, and stopping at once after a side hop lands.
+The code is in `source/player.c`. After every landing, including the side hops, Link slides to a stop as the game's idle action slows him down.
 
 ## What this prototype tests
 
-- OOT-style player state machine (`source/player.c`) in OOT units and binary angles: ground movement, roll, Z-targeting, jumping and falling, ledge climbing, ladders and vines, and the sword
+- OOT-style player state machine (`source/player.c`) in OOT units and binary angles: ground movement, roll, Z-targeting, jumping and falling, ledge climbing, ladders and vines, the sword and the shield
 - Camera-relative 8-way movement and a following camera
 - Animation sampling with frame interpolation, walk/run blending, and crossfades between states (with the generated model)
 - A hierarchical placeholder rig with procedural limb swing, used when no model has been generated
@@ -188,11 +195,20 @@ Tested on DSi hardware: lock-on, switching, the side hops and backflip, the came
 Circling a friendly character drifts outwards, and the lock-on is released after about a second of side-running. As far as the decompiled code shows, the game does the same: the D-pad moves Link relative to the camera, the lock-on camera lets the target sit 25–45° off the centre of the view, and friendly characters have a short leash.
 
 Not yet:
-- the sword-drawn versions of the side walk and side run animations (the sheathed ones are used)
 - enemies (hostile lock-on and its camera)
 - Navi
 - the jump attack
 - the lock-on sounds
+
+## The Deku Shield
+
+Child Link carries the Deku Shield as in the game, using `gPlayerModelTypes` and `Player_SetModelsForHoldingShield`. It hangs on his back over the sheathed sword. While the sword is drawn, or while he guards, it is in his right fist.
+
+- **Standing guard** (R with nothing Z-targeted, `Player_ActionHandler_11`): Link stops, and the guard snaps up. The game starts `link_normal_defense` on its last frame, so there is no morph. He then holds `link_normal_defense_wait`. The D-pad aims the shield as the stick does in `Player_Action_80843188`. It is rotated into Link's frame, pitching the upper body up to 3500 and turning it (`upperLimbRot`), with the game's easing. Releasing R plays `link_normal_defense_end`, and moving cancels it.
+- **Shield stab**: B while guarding with the sword drawn plays `link_normal_defense_kiru` (`func_808428D8`). The guard then resumes.
+- **While Z-targeting** (`func_80834758`): R raises the shield on the upper body only, so Link keeps side-walking, side-running and back-running. The pose is `link_anchor_waitR2defense` or `waitL2defense`, held on its last frame and copied onto the upper-body limbs (`sUpperBodyLimbCopyMap`). Standing still, it is copied onto the whole body. Releasing R plays it backwards. There is no sword slash while guarding.
+
+Not yet: blocking and deflecting attacks (there are no enemies), the shield sounds, and losing the Deku Shield to fire. Link starts with the shield equipped. Set `has_shield = 0` in `player_init` to play without it.
 
 ## Optional: talking and signs
 
@@ -272,7 +288,7 @@ Tested on DSi hardware with the generated headers: the controls, camera and came
 
 ## Not yet implemented
 
-- Player: the shield, the jump attack, items, swimming, taking damage and health
+- Player: blocking attacks with the shield, the jump attack, items, swimming, taking damage and health
 - Enemies, and the hostile lock-on and battle camera
 - Navi, and the lock-on and other sound effects
 - The skybox, cuttable grass and bushes, and room loading/unloading

@@ -44,7 +44,7 @@ This is a general-purpose custom-model import milestone, not an extractor for Ni
 Everything below is native DS code (not emulation), tested on DSi hardware. Game data comes only from your own ROM, converted locally:
 - **Extraction**: ZeldaRET's `make setup VERSION=ntsc-1.2` extracts the ROM to `extracted/ntsc-1.2/` (gitignored).
 - **Converters** in [`scripts/`](scripts/) turn the extraction into C headers. The headers are gitignored and never committed:
-  - `convert_link_child.py`: child Link's skinned model, textures, face, and 42 animations
+  - `convert_link_child.py`: child Link's skinned model, textures, face, and 53 animations
   - `convert_scene.py`: Kokiri Forest's rooms, textures, collision, props and animated water, plus the six pre-rendered buildings you can walk into
   - `convert_npcs.py`: the Kokiri, Mido and Saria, with their animations and placements
   - `convert_text.py`: the messages the characters and signs use

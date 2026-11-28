@@ -12,7 +12,8 @@ dsi-player-movement prototype:
     wrap/mirror modes,
   * per-material colours from the N64 colour combiner (primitive and
     environment colours), which the DS multiplies with the texture,
-  * the wait, walk, run and roll player animations.
+  * the Kokiri Sword and Deku Shield display lists that Player swaps in,
+  * the player animations in DEFAULT_ANIMS.
 
 The generated header contains Nintendo's model data. It is gitignored and
 must never be committed. This script itself contains no game data.
@@ -80,15 +81,35 @@ DEFAULT_ANIMS = (
     # side walk, the side run's left/right pair, and running backwards
     "link_normal_side_walk_free", "link_normal_side_walkL_free", "link_normal_side_walkR_free",
     "link_normal_back_run", "link_normal_back_brake", "link_normal_back_brake_end",
+    # Deku Shield: standing guard (PLAYER_ANIMGROUP_defense / _wait / _end for
+    # PLAYER_ANIMTYPE_2), the stab from behind the shield, and the upper-body
+    # guard while Z-targeting (D_808543A4 / D_808543AC)
+    "link_normal_defense", "link_normal_defense_wait", "link_normal_defense_end",
+    "link_normal_defense_kiru", "link_anchor_waitR2defense", "link_anchor_waitL2defense",
+    # landing from a running jump before falling below the take-off height
+    "link_normal_run_jump_end",
+    # dropping from a ledge (func_80837B9C), and hanging after the jump-grab
+    "link_normal_landing_wait", "link_normal_jump_climb_wait",
+    # the side run's left/right pair with the sword or shield in hand
+    # (PLAYER_ANIMGROUP_side_walkL / R for PLAYER_ANIMTYPE_1 and _2)
+    "link_anchor_side_walkL", "link_anchor_side_walkR",
 )
 
 # Display groups (LinkBatch.group): the DS draws group 0 always and chooses
-# one of each pair below, as Player does by swapping limb display lists.
-GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_LEFT_FIST_SWORD, GROUP_BACK_SWORD, GROUP_BACK_EMPTY = range(5)
-LIMB_GROUPS = {"gLinkChildLeftHandLimb": GROUP_LEFT_HAND, "gLinkChildBackLimb": GROUP_BACK_SWORD}
-EXTRA_DLS = [  # (limb, display list, group): the sword drawn
+# one display list per hand and for the back, as Player does by swapping limb
+# display lists (sPlayerDListGroups).
+(GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_LEFT_FIST_SWORD, GROUP_BACK_SWORD, GROUP_BACK_EMPTY,
+ GROUP_RIGHT_HAND, GROUP_RIGHT_FIST_SHIELD, GROUP_BACK_SHIELD_SWORD) = range(8)
+LIMB_GROUPS = {"gLinkChildLeftHandLimb": GROUP_LEFT_HAND, "gLinkChildBackLimb": GROUP_BACK_SWORD,
+               "gLinkChildRightHandLimb": GROUP_RIGHT_HAND}
+EXTRA_DLS = [  # (limb, display list, group)
+    # the sword drawn: Kokiri Sword in the left fist, empty sheath on the back
     ("gLinkChildLeftHandLimb", "gLinkChildLeftFistAndKokiriSword%sDL", GROUP_LEFT_FIST_SWORD),
     ("gLinkChildBackLimb", "gLinkChildBackKokiriSheath%sDL", GROUP_BACK_EMPTY),
+    # Deku Shield in the right fist (PLAYER_MODELTYPE_RH_SHIELD), or on the
+    # back over the sheathed sword (PLAYER_MODELTYPE_BACK_SHIELD_SWORD_IN_SHEATH)
+    ("gLinkChildRightHandLimb", "gLinkChildRightFistAndDekuShield%sDL", GROUP_RIGHT_FIST_SHIELD),
+    ("gLinkChildBackLimb", "gLinkChildBackDekuShieldKokiriSwordInSheath%sDL", GROUP_BACK_SHIELD_SWORD),
 ]
 # Player_OverrideLimbDrawGameplayCommon: child Link shares adult animations and
 # scales the root translation by 0.64 so his feet reach the ground.
@@ -269,10 +290,18 @@ class Converter:
             self.vtx_cache[name] = parse_vtx(read_inc(path))
         return self.vtx_cache[name]
 
+    def texture_pngs(self, name):
+        """PNG files extracted for a texture name, in any object (cached: a
+        glob over every object folder is slow, and materials repeat)."""
+        cache = self.__dict__.setdefault("png_cache", {})
+        if name not in cache:
+            cache[name] = sorted(self.root.glob("assets/objects/*/" + name + ".*png"))
+        return cache[name]
+
     def texture(self, name):
         """Index of a texture, decoding it on first use; None if not found."""
         if name not in self.textures:
-            hits = sorted(self.root.glob("assets/objects/*/" + name + ".*png"))
+            hits = self.texture_pngs(name)
             if not hits:
                 self.warnings.add("texture not found, drawing untextured: " + name)
                 self.textures[name] = None
@@ -296,7 +325,7 @@ class Converter:
                 tex = self.texture(state["tex"])
                 # PNGs of CI textures are baked with the extractor's palette;
                 # make sure that is the palette this display list loads.
-                hits = sorted(self.root.glob("assets/objects/*/" + state["tex"] + ".*png"))
+                hits = self.texture_pngs(state["tex"])
                 m = re.search(r"\.tlut_(\w+)\.png$", hits[0].name) if hits else None
                 if m and state["tlut"] and m.group(1) != state["tlut"]:
                     raise SystemExit("%s is baked with %s but the display list loads %s" % (
@@ -715,18 +744,24 @@ def sample_texture(t, flags, u, v):
 
 def write_preview(path, limbs, conv, anims, textured=True):
     by_name = {a["name"]: a for a in anims}
-    # (animation, frame, camera yaw)
-    panels = [("link_normal_wait", 0, 0.0), ("link_normal_wait", 0, math.pi / 2), ("link_normal_wait", 0, math.pi)]
+    # (animation, frame, camera yaw, display groups)
+    sheathed = (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_RIGHT_HAND, GROUP_BACK_SHIELD_SWORD)
+    guarding = (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_RIGHT_FIST_SHIELD, GROUP_BACK_SWORD)
+    panels = [("link_normal_wait", 0, 0.0, sheathed), ("link_normal_wait", 0, math.pi / 2, sheathed),
+              ("link_normal_wait", 0, math.pi, sheathed)]
     for name in ("link_normal_walk", "link_normal_run", "link_normal_landing_roll"):
         if name in by_name:
-            panels.append((name, 0, math.pi / 2))
-            panels.append((name, by_name[name]["frames"] // 2, math.pi / 2))
+            panels.append((name, 0, math.pi / 2, sheathed))
+            panels.append((name, by_name[name]["frames"] // 2, math.pi / 2, sheathed))
+    if "link_normal_defense_wait" in by_name:   # the shield raised
+        panels.append(("link_normal_defense_wait", 0, 0.0, guarding))
+        panels.append(("link_normal_defense_wait", 0, math.pi / 2, guarding))
     posed = []
-    for name, frame, yaw in panels:
+    for name, frame, yaw, groups in panels:
         mats = pose_matrices(limbs, by_name.get(name), frame)
         tris = []
         for mat, verts, group in conv.tris:
-            if group not in (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_BACK_SWORD):
+            if group not in groups:
                 continue
             pts = []
             for v in verts:

@@ -154,12 +154,20 @@ static inline int to_nds_angle(s16 a) { return a >> 1; }
 // drawing per limb, each limb's final matrix is stored in a hardware stack
 // slot so the skinned mesh can pick matrices per vertex afterwards.
 static int root_adjust = 1;
+static const s16 *upper_rot;
 
 static void build_limb_matrices(int limb, const s16 *pose)
 {
     while (limb != LIMB_DONE) {
         const LinkLimb *l = &link_child_limbs[limb];
         glPushMatrix();
+        if (limb == LINK_LIMB_UPPER && upper_rot) {
+            // Player_OverrideLimbDrawGameplayCommon: upperLimbRot turns the
+            // upper body about the waist (shield aiming).
+            glRotateYi(to_nds_angle(upper_rot[1]));
+            glRotateXi(to_nds_angle(upper_rot[0]));
+            glRotateZi(to_nds_angle(upper_rot[2]));
+        }
         if (limb == 0 && root_adjust)
             // Child Link shares adult animations; the game scales the root
             // translation by 0.64 (Player_OverrideLimbDrawGameplayCommon).
@@ -198,10 +206,11 @@ void link_model_anim_root(int anim, int frame, s16 root[3])
 }
 
 void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
-                     int child_root_adjust)
+                     int child_root_adjust, const s16 *upper)
 {
     glPushMatrix();
     root_adjust = child_root_adjust;
+    upper_rot = upper;
     build_limb_matrices(0, pose);
 
     for (int b = 0; b < LINK_CHILD_BATCH_COUNT; b++) {
@@ -249,9 +258,9 @@ void link_model_sample(int anim, int frame_fx, s16 pose[LINK_ANIM_STRIDE])
     for (int i = 0; i < LINK_ANIM_STRIDE; i++) pose[i] = 0;
 }
 void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
-                     int child_root_adjust)
+                     int child_root_adjust, const s16 *upper)
 {
-    (void)pose; (void)eyes; (void)mouth; (void)groups; (void)child_root_adjust;
+    (void)pose; (void)eyes; (void)mouth; (void)groups; (void)child_root_adjust; (void)upper;
 }
 void link_model_anim_root(int anim, int frame, s16 root[3])
 {

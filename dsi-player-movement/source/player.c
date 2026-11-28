@@ -46,6 +46,11 @@
 #define JUMP_VEL_BASE     1.25f // IREG(68)
 #define JUMP_VEL_PER_SPEED 0.4f // IREG(69) / 1000
 #define HARD_LANDING     80.0f  // fall distance that plays the full landing
+#define ROLL_LANDING_MAX 800.0f // below this, landing with the stick forward rolls
+#define FALL_STUN        400.0f // func_80843E64: falls this long cut the landing short...
+#define FALL_STUN_LONG   800.0f // ...and this long stun for twice as long
+#define STUN_LANDING_FRAME 8.0f // the landing's endFrame while stunned
+#define STUN_SHAKE       40     // root y offset while stunned (model units)
 #define VOID_OUT_FALL  1000.0f  // falling this far with no floor below voids out
 
 // ---- Collision and ledges (child sAgeProperties) -------------------------------
@@ -62,6 +67,13 @@
 #define CHILD_UNK_08     (11.0f / 17.0f)
 #define LEDGE_PULL_RATE  1.5f   // Math_StepToF(&shape.yOffset, 0, 150) per frame
 #define LEDGE_CLIMB_SPEED 1.3f
+#define GRAB_JUMP_FRAME  8.0f   // 250jump_start: the jump leaves the ground here
+#define GRAB_JUMP_VEL    0.072f // ...at yDistToLedge * this + 1 (child)
+#define GRAB_MAX_YD      150.0f // Player_Action_8084411C: catch ledges lower than this
+#define GRAB_MIN_HEIGHT  (70.0f * CHILD_UNK_08) // ...and higher than this above the floor
+#define LINK_STAND_ROOT_Y 3377  // root height of the standing pose (model units)
+#define HANG_DROP_SPEED  -0.8f  // func_80837B9C: letting go pushes Link off the wall
+#define JUMP_ANIM_SPEED  (2.0f / 3.0f)  // PLAYER_ANIM_ADJUSTED_SPEED (func_80838940)
 
 // ---- Z-targeting ---------------------------------------------------------------
 #define LOCK_ON_TURN     4000   // Player_UpdateShapeYaw: face the focus actor
@@ -81,7 +93,14 @@
 #define BACK_RUN_FRAMES  16.0f
 
 // ---- Sword --------------------------------------------------------------------
-#define SHEATHE_FRAMES   60     // approximation: sheathe after 3 s without attacking
+#define PUTAWAY_COOLDOWN 20     // putAwayCooldownTimer: A puts the sword away after this
+
+// ---- Deku Shield (Player_Action_80843188) ---------------------------------------
+#define SHIELD_AIM_PITCH  100   // focus.rot.x target per unit of stick y
+#define SHIELD_AIM_YAW   -120   // upperLimbRot.y target per unit of stick x
+#define SHIELD_PITCH_MAX 3500
+#define SHIELD_PITCH_STEP_MIN 100
+#define SHIELD_YAW_STEP_MIN    50
 
 #define MORPH_VBLANKS 12
 
@@ -194,6 +213,10 @@ static void update_pose(Player *p)
     s16 target[LINK_ANIM_STRIDE];
     if (p->pose_kind == POSE_CLIP) {
         link_model_sample(p->clip, frame_fx(p->clip_frame), target);
+        // Player_Action_Idle: held on the cut-short landing, the model shakes
+        // up and down by the stun timer's parity.
+        if (p->state == PS_LAND && p->land_stun && p->clip_frame >= STUN_LANDING_FRAME)
+            target[1] += (p->land_stun & 1) ? STUN_SHAKE : -STUN_SHAKE;
         if (p->clip_root_motion) {
             // Draw the root relative to where this clip started (the world
             // position carries the movement already committed).
@@ -214,15 +237,18 @@ static void update_pose(Player *p)
         }
         link_model_sample(p->pose_clip, frame_fx(f), target);
     } else if (p->pose_kind == POSE_SIDE_WALK) {
-        const int anim = p->sword_out ? LINK_ANIM_SIDE_WALK : LINK_ANIM_SIDE_WALK_FREE;
+        // PLAYER_ANIMTYPE_DEFAULT unless the sword or shield is in hand.
+        const int anim = p->sword_out || p->zshield == 1 ? LINK_ANIM_SIDE_WALK : LINK_ANIM_SIDE_WALK_FREE;
         link_model_sample(anim, frame_fx(p->zframe), target);
     } else if (p->pose_kind == POSE_SIDE_RUN) {
         // func_80841860: the right and left side runs at phase * 16/29,
         // blended by side_blend.
+        // With the sword or shield in hand, the anchor pair (PLAYER_ANIMTYPE_1/2).
         s16 left[LINK_ANIM_STRIDE];
         const float f = p->phase * (16.0f / WALK_ANIM_FRAMES);
-        link_model_sample(LINK_ANIM_SIDE_RUN_R, frame_fx(f), target);
-        link_model_sample(LINK_ANIM_SIDE_RUN_L, frame_fx(f), left);
+        const int armed = p->sword_out || p->zshield == 1;
+        link_model_sample(armed ? LINK_ANIM_SIDE_RUN_R_SWORD : LINK_ANIM_SIDE_RUN_R, frame_fx(f), target);
+        link_model_sample(armed ? LINK_ANIM_SIDE_RUN_L_SWORD : LINK_ANIM_SIDE_RUN_L, frame_fx(f), left);
         link_model_blend(target, left, (int)(p->side_blend * 256.0f), target);
     } else if (p->pose_kind == POSE_BACK) {
         // func_80841138: back walk, with the back run weighted in above
@@ -253,9 +279,50 @@ static void update_pose(Player *p)
         for (int i = 0; i < LINK_ANIM_STRIDE; i++) p->pose[i] = target[i];
     }
     p->child_root_adjust = !(p->pose_kind == POSE_CLIP && p->clip_root_motion);
+
+    if (p->zshield) {
+        // Player_UpdateUpperBody: the upper-body guard replaces the upper
+        // limbs (sUpperBodyLimbCopyMap) while moving; standing still in the
+        // wait animation it replaces the whole body (not the face).
+        s16 guard[LINK_ANIM_STRIDE];
+        link_model_sample(p->zshield_anim, frame_fx(p->zshield_frame), guard);
+        const int whole = p->speed == 0.0f && p->pose_kind == POSE_WAIT;
+        for (int i = whole ? 0 : 3 + LINK_LIMB_UPPER * 3; i < LINK_ANIM_STRIDE - 1; i++)
+            p->pose[i] = guard[i];
+    }
 }
 
 // ---- State changes ------------------------------------------------------------
+
+// Player_Action_8084411C: the falling pose is the landing's first frame,
+// held (endFrame 0), blended in over 8 frames.
+static void start_fall_pose(Player *p)
+{
+    play_clip(p, LINK_ANIM_LANDING, 0.0f, 0, 0);
+    p->jump_hold = -1;
+}
+
+// Player_SetupRoll: the landing roll animation at speed 1.25, keeping the
+// current speed and direction (Player_Action_Roll steers it).
+static void start_roll(Player *p)
+{
+    p->state = PS_ROLL;
+    p->grounded = 1;
+    p->vel_y = 0.0f;
+    p->y_visual = 0.0f;
+    p->hop = 0;
+    p->jump_hold = 0;
+    p->grab_jump = 0;
+    p->roll_frame = 0.0f;
+    p->clip = LINK_ANIM_ROLL;
+    p->clip_speed = ROLL_ANIM_SPEED;
+    p->clip_root_motion = 0;
+    p->clip_ended = 0;
+    p->clip_loop = 0;
+    p->clip_frame = 0.0f;
+    set_pose(p, POSE_CLIP, LINK_ANIM_ROLL, 1);
+    p->parallel = 0;
+}
 
 static void enter_ground(Player *p, int morph)
 {
@@ -264,6 +331,9 @@ static void enter_ground(Player *p, int morph)
     p->vel_y = 0.0f;
     p->y_visual = 0.0f;
     p->hop = 0;
+    p->jump_hold = 0;
+    p->grab_jump = 0;
+    p->land_stun = 0;
     p->zmove = ZM_IDLE;
     set_pose(p, p->speed > 0.0f ? POSE_MOVE : POSE_WAIT, -1, morph);
 }
@@ -278,10 +348,12 @@ static void enter_air(Player *p, int jump)
         const s16 diff = (s16)(p->yaw - p->shape_yaw);
         const int run_jump = abs_s16(diff) < 0x1000 && p->speed > 4.0f;
         p->vel_y = p->speed > JUMP_FULL_SPEED ? JUMP_VEL_FULL : JUMP_VEL_BASE + JUMP_VEL_PER_SPEED * p->speed;
-        play_clip(p, run_jump ? LINK_ANIM_RUN_JUMP : LINK_ANIM_JUMP, 1.0f, 0, 0);
+        p->jump_hold = 1;
+        play_clip(p, run_jump ? LINK_ANIM_RUN_JUMP : LINK_ANIM_JUMP, JUMP_ANIM_SPEED, 0, 0);
     } else {
+        // actionVar2 = 0: the falling pose from the first falling frame.
         p->vel_y = 0.0f;
-        play_clip(p, LINK_ANIM_FALL, 1.0f, 1, 0);
+        start_fall_pose(p);
     }
 }
 
@@ -298,6 +370,8 @@ static void start_hop(Player *p, int dir)
     p->speed = (dir & 1) ? HOP_SPEED_SIDE : HOP_SPEED_BACK;
     p->yaw = (s16)(p->shape_yaw + (dir << 14));
     p->hop = dir;
+    p->jump_hold = -1;      // the hop keeps its own animation all the way down
+    p->grab_jump = 0;
     play_clip(p, anims[dir], HOP_ANIM_SPEED, 0, 0);
 }
 
@@ -317,9 +391,15 @@ static void start_ledge_climb(Player *p, float nx, float nz, float wall_dist, fl
     int anim;
     float rise;
     if (yd >= LEDGE_JUMP_GRAB) {
-        // Approximation: the jump-and-grab is shown as the grab's pull-up.
-        anim = LINK_ANIM_JUMP_CLIMB_UP;
-        rise = 37.4f;
+        // Player_ActionHandler_12: too high to step up. Crouch and jump
+        // (250jump_start); the jump leaves the ground on frame 8 and catches
+        // the ledge on the way down (update_air, then PS_HANG).
+        p->speed = 1.0f;
+        p->ledge_yd = yd;
+        p->grab_jump = 1;
+        p->jump_hold = -1;
+        play_clip(p, LINK_ANIM_JUMP_250_START, LEDGE_CLIMB_SPEED, 0, 0);
+        return;
     } else if (yd >= LEDGE_STEP_150) {
         anim = LINK_ANIM_STEP_UP_150;
         rise = 59.0f * CHILD_UNK_08;
@@ -334,6 +414,45 @@ static void start_ledge_climb(Player *p, float nx, float nz, float wall_dist, fl
     p->y += yd;
     p->y_visual = -(yd - rise);
     play_clip(p, anim, LEDGE_CLIMB_SPEED, 0, 0);
+}
+
+// func_8083A5C4: catch the ledge yd above the feet and hang from it. Link's
+// position goes onto the ledge's edge; the hanging animation draws him below.
+static void start_hang(Player *p, float nx, float nz, float yd)
+{
+    face_wall(p, nx, nz);
+    p->state = PS_HANG;
+    p->grounded = 1;
+    p->speed = 0.0f;
+    p->vel_y = 0.0f;
+    p->y_visual = 0.0f;
+    p->grab_jump = 0;
+    p->jump_hold = 0;
+    p->hang_ready = 0;
+    p->x -= (WALL_RADIUS + 1.0f) * nx;
+    p->z -= (WALL_RADIUS + 1.0f) * nz;
+    p->y += yd;
+    play_clip(p, LINK_ANIM_JUMP_CLIMB_HOLD, 1.0f, 0, 0);
+}
+
+// func_80837B60 + func_80837B9C: let go. The world position moves to where
+// the hanging model is, and Link drops away from the wall.
+static void drop_from_hang(Player *p)
+{
+    s16 root[3];
+    link_model_anim_root(p->clip, (int)p->clip_frame, root);
+    const float back = root[2] * 0.01f * CHILD_ROOT_SCALE;
+    p->x += sinf(angle_to_rad(p->shape_yaw)) * back;
+    p->z += cosf(angle_to_rad(p->shape_yaw)) * back;
+    p->y += (root[1] - LINK_STAND_ROOT_Y) * 0.01f * CHILD_ROOT_SCALE;
+    p->state = PS_AIR;
+    p->grounded = 0;
+    p->vel_y = 0.0f;
+    p->speed = HANG_DROP_SPEED;
+    p->fall_start_y = p->y;
+    p->jump_hold = 1;
+    play_clip(p, LINK_ANIM_LANDING_WAIT, 1.0f, 1, 0);
+    p->morph = 0;
 }
 
 // func_8083EC18: grab a ladder or vines.
@@ -430,10 +549,13 @@ static void update_climb(Player *p, int dx, int dy)
     }
 }
 
-static void update_air(Player *p, int has_scene, float limit)
+// stick_dir: the D-pad relative to Link's facing, as player_stick_direction
+// (-1 none, 0 forward = PLAYER_STICK_DIR_FORWARD).
+static void update_air(Player *p, int has_scene, float limit, int stick_dir)
 {
-    if (advance_clip(p) && (p->clip == LINK_ANIM_RUN_JUMP || p->clip == LINK_ANIM_JUMP))
-        play_clip(p, LINK_ANIM_FALL, 1.0f, 1, 0);
+    // The jump animations hold their last frame until the falling pose
+    // takes over below.
+    advance_clip(p);
 
     // Still facing the locked-on actor in the air (Player_UpdateShapeYaw).
     if (p->ztarget == 2)
@@ -449,8 +571,9 @@ static void update_air(Player *p, int has_scene, float limit)
 
     float fy = 0.0f;
     int found = 1;
+    SceneWall wall = { 0 };
     if (has_scene) {
-        scene_push_walls(&p->x, &p->z, p->y + WALL_HEIGHT, WALL_RADIUS, NULL);
+        scene_push_walls(&p->x, &p->z, p->y + WALL_HEIGHT, WALL_RADIUS, &wall);
         // In the air only walls stop Link; a missing floor below just means
         // he keeps falling (and voids out if there is nothing at all).
         // Search down from where Link was before this step, so a floor he
@@ -462,6 +585,25 @@ static void update_air(Player *p, int has_scene, float limit)
         if (p->x >  limit) p->x =  limit;
         if (p->z < -limit) p->z = -limit;
         if (p->z >  limit) p->z =  limit;
+    }
+
+    if (p->vel_y < 0.0f) {
+        // Player_Action_8084411C, on the way down:
+        if (p->jump_hold == 0 || (p->jump_hold == 1 && (wall.hit || p->y < p->fall_start_y))) {
+            // The falling pose takes over from a jump once Link is below
+            // where he took off or touches a wall (at once for a plain fall).
+            start_fall_pose(p);
+        } else if (p->grab_jump && wall.hit && p->speed > 0.0f) {
+            // The jump-grab: falling against the wall, catch the ledge.
+            int ledge;
+            const float ly = ledge_height(p->x - wall.nx * (WALL_RADIUS + 10.0f),
+                                          p->z - wall.nz * (WALL_RADIUS + 10.0f), p->y + LEDGE_CHECK, &ledge);
+            const float yd = ly - p->y;
+            if (ledge && yd >= 0.0f && yd < GRAB_MAX_YD && (!found || p->y - fy + yd > GRAB_MIN_HEIGHT)) {
+                start_hang(p, wall.nx, wall.nz, yd);
+                return;
+            }
+        }
     }
 
     if (!found && p->y < p->fall_start_y - VOID_OUT_FALL) {
@@ -479,22 +621,37 @@ static void update_air(Player *p, int has_scene, float limit)
         const float fall = p->fall_start_y - p->y;
         p->grounded = 1;
         p->vel_y = 0.0f;
-        if (p->hop) {
-            // The hop's own landing (D_80853D4C, not locked onto an enemy).
-            // Approximation: the speed stops at once (the game's idle action
-            // brakes it within a frame or two).
-            static const int ends[4] = { 0, LINK_ANIM_HOP_LEFT_END, LINK_ANIM_BACKFLIP_END, LINK_ANIM_HOP_RIGHT_END };
-            const int end = ends[p->hop];
-            p->hop = 0;
-            p->speed = 0.0f;
+        // Player_Action_8084411C: choose the landing. The hops have their
+        // own (D_80853D4C, not locked onto an enemy).
+        static const int ends[4] = { 0, LINK_ANIM_HOP_LEFT_END, LINK_ANIM_BACKFLIP_END, LINK_ANIM_HOP_RIGHT_END };
+        const int hop = p->hop;
+        int anim;
+        if (hop) anim = ends[hop];
+        else if (p->clip == LINK_ANIM_RUN_JUMP) anim = LINK_ANIM_RUN_JUMP_END;
+        else if (fall <= HARD_LANDING) anim = LINK_ANIM_SHORT_LANDING;
+        else if (fall < ROLL_LANDING_MAX && stick_dir == 0) {
+            start_roll(p);      // a longer drop with the stick forward rolls (and takes no damage)
+            return;
+        } else anim = LINK_ANIM_LANDING;
+        p->hop = 0;
+        p->jump_hold = 0;
+        p->grab_jump = 0;
+
+        // Every landing below hands over to the idle action, which slows
+        // Link down (Player_DecelerateToZero, in PS_LAND).
+        if (fall >= FALL_STUN) {
+            // func_80843E64: a damaging fall. The landing stops at frame 8
+            // and Link is stuck there for 10 game frames (20 from 800 up)
+            // before the rest plays (Player_Action_Idle's fallDamageStunTimer).
             p->state = PS_LAND;
-            play_clip(p, end, 1.0f, 0, 0);
-        } else if (p->speed > 0.5f && fall < HARD_LANDING) {
-            enter_ground(p, 1);             // keep running
+            p->land_stun = fall >= FALL_STUN_LONG ? 20 : 10;
+            play_clip(p, LINK_ANIM_LANDING, 1.0f, 0, 0);
+        } else if (!hop && stick_dir >= 0 && fall <= HARD_LANDING) {
+            // The idle action takes the stick at once: keep running.
+            enter_ground(p, 1);
         } else {
-            p->speed = 0.0f;
             p->state = PS_LAND;
-            play_clip(p, fall >= HARD_LANDING ? LINK_ANIM_LANDING : LINK_ANIM_SHORT_LANDING, 1.0f, 0, 0);
+            play_clip(p, anim, 1.0f, 0, 0);
         }
     }
 }
@@ -537,7 +694,9 @@ static int check_ledges(Player *p, const SceneWall *w, int blocked, int has_inpu
             p->state = PS_AIR;
             p->grounded = 0;
             p->fall_start_y = p->y;
-            play_clip(p, LINK_ANIM_JUMP, 1.0f, 0, 0);
+            p->jump_hold = 0;
+            p->grab_jump = 0;
+            play_clip(p, LINK_ANIM_JUMP, JUMP_ANIM_SPEED, 0, 0);
             return 1;
         }
     } else if (yd <= LEDGE_CHECK) {
@@ -762,6 +921,111 @@ static void update_z_pose(Player *p)
     }
 }
 
+// ---- Deku Shield -------------------------------------------------------------------
+
+// Player_ActionHandler_11: R with nothing Z-targeted. The guard snaps up (the
+// defense animation is started on its last frame, without a morph) and then
+// holds in defense_wait.
+static void start_shield(Player *p)
+{
+    p->state = PS_SHIELD;
+    p->shield_stab = 0;
+    p->zshield = 0;
+    p->upper_rot[0] = p->upper_rot[1] = p->upper_rot[2] = 0;
+    p->side_blend = p->side_blend_target = 0.0f;    // func_80833C3C
+    play_clip(p, LINK_ANIM_DEFENSE_WAIT, 1.0f, 1, 0);
+    p->morph = 0;
+}
+
+// Math_ScaledStepToS(&v, target, max(|target - v| * 0.25, min_step)), at 60 Hz.
+static s16 shield_aim_step(s16 v, s16 target, int min_step)
+{
+    int step = (int)(abs_s16((s16)(target - v)) * 0.25f);
+    if (step < min_step) step = min_step;
+    step = (int)(step * ANGLE_STEP_SCALE * DT);
+    return step_angle(v, target, step < 1 ? 1 : step);
+}
+
+// DO_ACTION_PUTAWAY: the sword is drawn and A would neither roll (that needs
+// the D-pad forward) nor attack or jump (those need Z-targeting).
+static int can_put_away(const Player *p, int stick_dir)
+{
+    return p->state == PS_GROUND && p->sword_out && !p->parallel && stick_dir != 0;
+}
+
+// Player_ApproachZeroBinang, at 60 Hz.
+static s16 approach_zero(s16 v)
+{
+    int step = (int)(abs_s16(v) * 0.1f);
+    if (step < 400) step = 400;
+    if (step > 4000) step = 4000;
+    return step_angle(v, 0, (int)(step * ANGLE_STEP_SCALE * DT));
+}
+
+// Player_Action_80843188: stand behind the shield, aim it with the D-pad,
+// stab with B if the sword is drawn, and lower it when R is let go.
+static void update_shield(Player *p, s16 cam_yaw, u16 held, u16 down)
+{
+    p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);   // Player_DecelerateToZero
+    if (advance_clip(p) && p->shield_stab) {
+        // The stab is over: back to holding the guard.
+        p->shield_stab = 0;
+        play_clip(p, LINK_ANIM_DEFENSE_WAIT, 1.0f, 1, 0);
+        p->morph = 0;
+    }
+
+    // Aim: the stick (here the D-pad at full tilt), rotated into Link's
+    // frame, pitches the guard and turns the upper body.
+    int dx = 0, dy = 0;
+    if (held & KEY_LEFT)  dx -= 1;
+    if (held & KEY_RIGHT) dx += 1;
+    if (held & KEY_UP)    dy += 1;
+    if (held & KEY_DOWN)  dy -= 1;
+    const float aim_y = dy * STICK_FULL * SHIELD_AIM_PITCH;
+    const float aim_x = dx * STICK_FULL * SHIELD_AIM_YAW;
+    const float rel = angle_to_rad((s16)(p->shape_yaw - cam_yaw));
+    int pitch = (int)(sinf(rel) * aim_x + aim_y * cosf(rel));
+    const s16 yaw = (s16)(int)(aim_x * cosf(rel) - sinf(rel) * aim_y);
+    if (pitch > SHIELD_PITCH_MAX) pitch = SHIELD_PITCH_MAX;
+    p->upper_rot[0] = shield_aim_step(p->upper_rot[0], (s16)pitch, SHIELD_PITCH_STEP_MIN);
+    p->upper_rot[1] = shield_aim_step(p->upper_rot[1], yaw, SHIELD_YAW_STEP_MIN);
+
+    if (p->shield_stab) return;     // the stab plays out first
+    // Player_ActionHandler_11 is checked again each frame: Z-targeting ends
+    // the standing guard (the upper-body guard takes over once it is down).
+    if ((held & KEY_R) && !p->ztarget) {
+        if ((down & KEY_B) && p->sword_out) {
+            // func_808428D8: stab from behind the shield.
+            p->shield_stab = 1;
+            play_clip(p, LINK_ANIM_DEFENSE_STAB, 1.0f, 0, 0);
+            p->morph = 0;
+        }
+        return;
+    }
+    // R let go: lower the shield (the models go back at once, func_8008EC70).
+    p->state = PS_SHIELD_END;
+    play_clip(p, LINK_ANIM_DEFENSE_END, 1.0f, 0, 0);
+    p->morph = 0;
+}
+
+// func_80834758 / func_80834B5C / func_80834894: R while Z-targeting raises
+// the shield on the upper body only (waitR2defense or waitL2defense, held on
+// its last frame), so Link keeps strafing; letting go plays it backwards.
+static void update_z_shield(Player *p, u16 held)
+{
+    if (p->zshield == 0 && (held & KEY_R) && p->has_shield) {
+        p->zshield_anim = p->side_blend < 0.5f ? LINK_ANIM_Z_DEFENSE_R : LINK_ANIM_Z_DEFENSE_L;
+        p->zshield_frame = (float)(link_model_anim_frames(p->zshield_anim) - 1);
+        p->zshield = 1;
+    } else if (p->zshield == 1 && !(held & KEY_R)) {
+        p->zshield = 2;
+    }
+    if (p->zshield == 2) {
+        p->zshield_frame -= LINK_ANIM_RATE * DT;
+        if (p->zshield_frame <= 0.0f) p->zshield = 0;
+    }
+}
+
 static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit)
 {
     int dx = 0, dy = 0;
@@ -783,6 +1047,8 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         p->zmove = p->speed > 0.0f ? ZM_RUN : ZM_IDLE;
     }
     if (p->ztarget == 2) p->parallel_yaw = atan2_angle(p->focus[0] - p->x, p->focus[2] - p->z);
+    if (p->state == PS_GROUND && p->parallel) update_z_shield(p, held);
+    else p->zshield = 0;
     const int stick_dir = has_input ? (int)((u16)((s16)(yaw_target - p->shape_yaw) + 0x2000) >> 14) : -1;
 
     float speed_target = has_input ? speed_from_stick((held & KEY_Y) ? STICK_WALK : STICK_FULL) : 0.0f;
@@ -811,11 +1077,15 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
             p->zmove = ZM_IDLE;
             set_pose(p, POSE_MOVE, -1, 1);
         }
-    } else if (down & KEY_B) {
+    } else if ((held & KEY_R) && p->has_shield && !p->parallel) {
+        // Player_ActionHandler_11: raise the shield.
+        start_shield(p);
+        return;
+    } else if ((down & KEY_B) && p->zshield != 1) {
         // Kokiri Sword: draw it if needed and slash (D_80854190 forward slash).
+        // Not while shielding (Player_ActionHandler_7).
         p->state = PS_ATTACK;
         p->sword_out = 1;
-        p->sheathe_timer = SHEATHE_FRAMES;
         p->combo_queued = 0;
         if (has_input && !p->parallel) p->shape_yaw = p->yaw = yaw_target;
         play_clip(p, LINK_ANIM_SLASH, 1.0f, 0, 0);
@@ -824,21 +1094,17 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         // Player_ActionHandler_10: side hop or backflip.
         start_hop(p, stick_dir);
         return;
+    } else if ((down & KEY_A) && can_put_away(p, stick_dir) && p->putaway_cooldown == 0) {
+        // Player_ActionHandler_Roll: no roll without the D-pad forward, so
+        // A puts the sword away.
+        p->sword_out = 0;
+        p->putaway_cooldown = PUTAWAY_COOLDOWN;
     } else if ((down & KEY_A) && (has_input || p->parallel)) {
         // Player_TryRoll; while Z-targeting A also rolls with the D-pad
         // forward or released (the jump attack is not implemented yet).
-        p->state = PS_ROLL;
-        p->roll_frame = 0.0f;
         if (!has_input) p->yaw = p->shape_yaw;
         else if (p->speed == 0.0f || p->parallel) p->yaw = p->shape_yaw = yaw_target;
-        p->clip = LINK_ANIM_ROLL;
-        p->clip_speed = ROLL_ANIM_SPEED;
-        p->clip_root_motion = 0;
-        p->clip_ended = 0;
-        p->clip_loop = 0;
-        p->clip_frame = 0.0f;
-        set_pose(p, POSE_CLIP, LINK_ANIM_ROLL, 1);
-        p->parallel = 0;
+        start_roll(p);
     } else if (p->parallel) {
         update_z_move(p, has_input, yaw_target, held);
     } else if (!has_input) {
@@ -913,9 +1179,16 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
 
     if (p->state != PS_GROUND) return;
 
-    // Sheathe the sword after a while without attacking.
-    if (p->sword_out && !p->parallel && game_frame(p) && --p->sheathe_timer <= 0)
-        p->sword_out = 0;
+    // Player_UpdateDoAction: "Put Away" is offered on A while the sword is
+    // drawn, Link is not Z-targeting and the D-pad is not pushed forward,
+    // but A only works once it has been offered for 20 frames.
+    if (game_frame(p)) {
+        if (can_put_away(p, stick_dir)) {
+            if (p->putaway_cooldown > 0) p->putaway_cooldown--;
+        } else {
+            p->putaway_cooldown = PUTAWAY_COOLDOWN;
+        }
+    }
 
     // Animation timing (Z-targeting chooses its own in update_z_move).
     if (p->parallel) {
@@ -949,7 +1222,6 @@ static void update_attack(Player *p, u16 down)
     } else if (p->clip == LINK_ANIM_COMBO && done) {
         play_clip(p, LINK_ANIM_COMBO_END, 1.0f, 0, 0);
     } else if (done) {
-        p->sheathe_timer = SHEATHE_FRAMES;
         enter_ground(p, 1);
     }
 }
@@ -967,7 +1239,40 @@ void player_init(Player *p, float x, float y, float z, s16 yaw)
     p->pose_kind = POSE_WAIT;
     p->pose_clip = -1;
     p->child_root_adjust = 1;
+    p->has_shield = 1;
     update_pose(p);
+}
+
+// Keep moving on the ground at the current speed while an animation plays:
+// the landings slow down to a stop (Player_DecelerateToZero), the jump-grab's
+// crouch keeps pressing into the wall. Returns 1 if Link left the ground.
+static int slide_on_ground(Player *p, int has_scene, float limit)
+{
+    if (p->state == PS_LAND) p->speed = step_to(p->speed, 0.0f, STOP_DECEL * DT);
+    if (p->speed == 0.0f) return 0;
+    const float old_x = p->x, old_z = p->z;
+    p->x += sinf(angle_to_rad(p->yaw)) * p->speed * DT;
+    p->z += cosf(angle_to_rad(p->yaw)) * p->speed * DT;
+    if (!has_scene) {
+        if (p->x < -limit) p->x = -limit;
+        if (p->x >  limit) p->x =  limit;
+        if (p->z < -limit) p->z = -limit;
+        if (p->z >  limit) p->z =  limit;
+        return 0;
+    }
+    scene_push_walls(&p->x, &p->z, p->y + WALL_HEIGHT, WALL_RADIUS, NULL);
+    float fy;
+    if (!scene_floor_height(p->x, p->z, p->y + STEP_UP, &fy)) {
+        p->x = old_x;               // a tall step, or outside the map
+        p->z = old_z;
+        return 0;
+    }
+    if (fy >= p->y - AUTO_JUMP_DROP) {
+        p->y = fy;
+        return 0;
+    }
+    enter_air(p, 0);                // slid off an edge
+    return 1;
 }
 
 void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit)
@@ -985,13 +1290,42 @@ void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, fl
         update_ground(p, cam_yaw, held, down, has_scene, limit);
         break;
     case PS_AIR:
-        update_air(p, has_scene, limit);
+        update_air(p, has_scene, limit, player_stick_direction(p, cam_yaw, held));
         break;
     case PS_LAND:
+        if (p->land_stun) {
+            // Stunned: play up to frame 8, hold it while the timer runs out
+            // (one tick per game frame), then the rest of the landing plays.
+            if (p->clip_frame < STUN_LANDING_FRAME) {
+                advance_clip(p);
+                if (p->clip_frame > STUN_LANDING_FRAME) p->clip_frame = STUN_LANDING_FRAME;
+            } else if (game_frame(p)) {
+                p->land_stun--;
+            }
+            break;
+        }
+        if (slide_on_ground(p, has_scene, limit)) break;
         if (advance_clip(p) || ((dx || dy) && p->clip_frame > 4.0f))
             enter_ground(p, 1);
         break;
     case PS_LEDGE: {
+        if (p->clip == LINK_ANIM_JUMP_250_START) {
+            // The jump-grab's crouch, still pressing against the wall.
+            p->speed = 1.0f;
+            const float before = p->clip_frame;
+            advance_clip(p);
+            if (slide_on_ground(p, has_scene, limit)) break;
+            if (before < GRAB_JUMP_FRAME && p->clip_frame >= GRAB_JUMP_FRAME) {
+                // func_80838940 with no new animation: the crouch plays on
+                // through the jump.
+                const float yd = p->ledge_yd < LEDGE_CHECK ? p->ledge_yd : LEDGE_CHECK;
+                p->state = PS_AIR;
+                p->grounded = 0;
+                p->fall_start_y = p->y;
+                p->vel_y = yd * GRAB_JUMP_VEL + 1.0f;
+            }
+            break;
+        }
         const int done = advance_clip(p);
         // The model rises back to the ledge (150-unit steps of shape.yOffset).
         if (p->clip == LINK_ANIM_STEP_UP_100 || p->clip_frame > 5.0f)
@@ -999,13 +1333,45 @@ void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, fl
         if (done) enter_ground(p, 1);
         break;
     }
+    case PS_HANG:
+        // Player_Action_8084BBE4: the catch plays, then Link hangs (loop).
+        if (advance_clip(p) && p->clip == LINK_ANIM_JUMP_CLIMB_HOLD)
+            play_clip(p, LINK_ANIM_JUMP_CLIMB_WAIT, 1.0f, 1, 0);
+        if (p->clip_frame >= 1.0f || p->clip != LINK_ANIM_JUMP_CLIMB_HOLD) p->hang_ready = 1;
+        if (!p->hang_ready) break;
+        if (dx || dy) {
+            // Any direction climbs up (func_8083A9B8).
+            p->state = PS_LEDGE;
+            play_clip(p, LINK_ANIM_JUMP_CLIMB_UP, LEDGE_CLIMB_SPEED, 0, 0);
+            p->morph = 0;
+        } else if (down & KEY_A) {
+            drop_from_hang(p);
+        }
+        break;
     case PS_CLIMB:
         update_climb(p, dx, dy);
         break;
     case PS_ATTACK:
         update_attack(p, down);
         break;
+    case PS_SHIELD:
+        update_shield(p, cam_yaw, held, down);
+        break;
+    case PS_SHIELD_END:
+        // The idle action (func_8083A060) takes any input at once; R raises
+        // the shield again.
+        if (advance_clip(p) || dx || dy || (held & KEY_R) || down) {
+            enter_ground(p, 1);
+            update_ground(p, cam_yaw, held, down, has_scene, limit);
+        }
+        break;
     }
+    if (p->state != PS_GROUND) {
+        p->zshield = 0;
+        p->putaway_cooldown = PUTAWAY_COOLDOWN;
+    }
+    if (p->state != PS_SHIELD)
+        for (int i = 0; i < 3; i++) p->upper_rot[i] = approach_zero(p->upper_rot[i]);
 
     if (game_frame(p))
         p->blink_face = link_blink_update(&p->blink);
@@ -1027,13 +1393,25 @@ int player_stick_direction(const Player *p, s16 cam_yaw, u16 held)
 
 u32 player_link_groups(const Player *p)
 {
-    return p->sword_out ? LINK_GROUPS_SWORD_OUT : LINK_GROUPS_SHEATHED;
+    // gPlayerModelTypes and Player_SetModelsForHoldingShield: with the sword
+    // drawn, or while shielding, the shield is in the right fist; otherwise
+    // it hangs on the back over the sheathed sword.
+    const int shielding = p->state == PS_SHIELD || p->zshield == 1;
+    const int in_hand = p->has_shield && (p->sword_out || shielding);
+    u32 g = LINK_GROUP_BIT(ALWAYS);
+    g |= p->sword_out ? LINK_GROUP_BIT(LEFT_FIST_SWORD) : LINK_GROUP_BIT(LEFT_HAND);
+    g |= in_hand ? LINK_GROUP_BIT(RIGHT_FIST_SHIELD) : LINK_GROUP_BIT(RIGHT_HAND);
+    if (p->sword_out) g |= LINK_GROUP_BIT(BACK_EMPTY);
+    else if (p->has_shield && !shielding) g |= LINK_GROUP_BIT(BACK_SHIELD_SWORD);
+    else g |= LINK_GROUP_BIT(BACK_SWORD);
+    return g;
 }
 
 const char *player_state_name(const Player *p)
 {
     switch (p->state) {
     case PS_GROUND:
+        if (p->zshield == 1) return "Z-target shield";
         if (p->ztarget == 2) return p->speed > 0.0f ? "lock-on move" : "lock-on";
         if (p->parallel) return p->speed > 0.0f ? "Z-target move" : "Z-target";
         return p->speed == 0.0f ? "wait" : p->speed > WALK_RUN_SPEED ? "run" : "walk";
@@ -1041,10 +1419,13 @@ const char *player_state_name(const Player *p)
     case PS_AIR:
         if (p->hop) return p->hop == 2 ? "backflip" : "side hop";
         return p->vel_y > 0.0f ? "jump" : "fall";
-    case PS_LAND: return "land";
+    case PS_LAND: return p->land_stun ? "land (stunned)" : "land";
+    case PS_HANG: return "hang from ledge";
     case PS_LEDGE: return "climb ledge";
     case PS_CLIMB: return p->climb_vines ? "vines" : "ladder";
     case PS_ATTACK: return "sword";
+    case PS_SHIELD: return p->shield_stab ? "shield stab" : "shield";
+    case PS_SHIELD_END: return "lower shield";
     }
     return "";
 }

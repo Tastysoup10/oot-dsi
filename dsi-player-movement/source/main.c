@@ -125,7 +125,7 @@ static void draw_link(const Player *p)
     glRotateYi(p->shape_yaw >> 1); // libnds uses 32768 units per circle
     int eyes, mouth;
     link_model_face(p->pose, p->blink_face, &eyes, &mouth);
-    link_model_draw(p->pose, eyes, mouth, player_link_groups(p), p->child_root_adjust);
+    link_model_draw(p->pose, eyes, mouth, player_link_groups(p), p->child_root_adjust, p->upper_rot);
     glPopMatrix(1);
 }
 
@@ -184,12 +184,25 @@ static void place_player(Player *player, OotCamera *cam, int spawn)
 //   make DEFINES=-DAUTOPLAY_TEST=2   (Kokiri Forest) start at Link's house ladder,
 //                                     climb it, slash twice, then Z-target strafe
 //   make DEFINES=-DAUTOPLAY_TEST=3   slash and combo every 2 s
+//   make DEFINES=-DAUTOPLAY_TEST=4   Deku Shield: guard and aim it, slash, guard and
+//                                     stab, then Z-target and side-walk behind it
 static void autoplay(int frame, u16 *held, u16 *down)
 {
     *down = 0;
 #if AUTOPLAY_TEST == 2
     *held = frame <= 560 ? KEY_UP : (frame >= 700 && frame < 800) ? (KEY_L | KEY_LEFT) : 0;
     if (frame == 600 || frame == 615) *down = KEY_B;
+#elif AUTOPLAY_TEST == 4
+    // 1-3 s: guard, aiming up then left; 4 s: slash (draws the sword);
+    // 5-6 s: guard and stab; 7-9 s: Z-target, guard and side-walk left.
+    *held = 0;
+    if (frame >= 60 && frame < 180) *held = KEY_R | (frame >= 90 && frame < 120 ? KEY_UP :
+                                                     frame >= 140 && frame < 170 ? KEY_LEFT : 0);
+    if (frame == 240) *down = KEY_B;
+    if (frame >= 300 && frame < 390) *held = KEY_R;
+    if (frame == 330) *down = KEY_B;
+    if (frame >= 420 && frame < 560) *held = KEY_L | (frame >= 440 ? KEY_R : 0) |
+                                              (frame >= 470 ? KEY_LEFT | KEY_Y : 0);
 #elif AUTOPLAY_TEST == 3
     // sword: slash and combo at 2 s, then again every 2 s
     *held = 0;
@@ -257,9 +270,10 @@ int main(void)
     printf("OOT DSi - PLAYER TEST\n");
     printf("--------------------------------");
     printf("D-PAD move  Y+D-PAD walk\n");
-    printf("A: roll (moving) / climb ledge\n");
+    printf("A: roll/climb/put sword away\n");
     printf("B: sword (press again: combo)\n");
     printf("L: Z-target  L+A+dir: side hop\n");
+    printf("R: shield (D-pad aims, B stabs)\n");
     printf("START: exit\n");
     int frame_counter = 0;
 

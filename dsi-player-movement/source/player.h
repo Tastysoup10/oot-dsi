@@ -4,7 +4,7 @@
 // An independent reimplementation of the behaviour of OOT's player actor as
 // documented by the ZeldaRET decompilation (z_player.c, z_player_lib.c):
 // running, rolling, Z-targeting, automatic jumps off ledges, ledge climbing,
-// ladders and vines, and the Kokiri Sword. No game code is included.
+// ladders and vines, the Kokiri Sword and the Deku Shield. No game code is included.
 #ifndef OOT_DSI_PLAYER_H
 #define OOT_DSI_PLAYER_H
 
@@ -17,9 +17,12 @@ typedef enum {
     PS_ROLL,
     PS_AIR,         // jumping or falling
     PS_LAND,        // landing animation
-    PS_LEDGE,       // pulling up onto a ledge
+    PS_LEDGE,       // pulling up onto a ledge (or crouching for the jump-grab)
+    PS_HANG,        // hanging from a ledge after the jump-grab (Player_Action_8084BBE4)
     PS_CLIMB,       // on a ladder or vines
     PS_ATTACK,      // Kokiri Sword slash
+    PS_SHIELD,      // standing behind the Deku Shield (Player_Action_80843188)
+    PS_SHIELD_END,  // lowering it (PLAYER_ANIMGROUP_defense_end)
 } PlayerState;
 
 typedef enum {
@@ -78,6 +81,12 @@ typedef struct {
 
     // Jumping and falling.
     float fall_start_y;
+    int jump_hold;      // actionVar2 = 1: the jump animation stays until Link falls
+                        // below where he took off or touches a wall
+    int grab_jump;      // the jump-grab's jump: catches the ledge when it falls against the wall
+    float ledge_yd;     // height of the ledge being jumped for
+    int hang_ready;     // actionVar1: the hang has settled and takes input
+    int land_stun;      // fallDamageStunTimer: 20 Hz frames held on the cut-short landing
     float safe_x, safe_y, safe_z;   // void-out respawn point (the entrance)
     s16 safe_yaw;
 
@@ -90,8 +99,16 @@ typedef struct {
 
     // Sword.
     int sword_out;
-    int sheathe_timer;
+    int putaway_cooldown;   // putAwayCooldownTimer: 20 Hz frames before A puts the sword away
     int combo_queued;
+
+    // Deku Shield.
+    int has_shield;     // equipped (currentShield == PLAYER_SHIELD_DEKU)
+    int shield_stab;    // stabbing from behind the shield (func_808428D8)
+    int zshield;        // upper-body guard while Z-targeting: 0 off, 1 up, 2 lowering
+    int zshield_anim;
+    float zshield_frame;
+    s16 upper_rot[3];   // upper body rotation (Player::upperLimbRot): shield aiming
 
     // Pose output.
     PoseKind pose_kind;
