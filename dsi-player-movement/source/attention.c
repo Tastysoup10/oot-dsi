@@ -3,6 +3,7 @@
 #include <math.h>
 #include "attention.h"
 #include "npc.h"
+#include "enemy.h"
 #include "text.h"
 
 #define PI 3.14159265358979323846f
@@ -69,11 +70,19 @@ static int on_screen(const View *v, const AttnActor *t)
 
 // ---- Finding actors (Attention_FindActor) ------------------------------------
 
+// Candidates in sAttentionCategorySearchOrder: enemies, then townspeople,
+// then the scene's signs. A candidate with range -1 cannot be targeted now.
 static int get_candidate(int scene, int i, AttnActor *t)
 {
-    // Townspeople first, then the scene's signs.
     float x, y, z, fy;
     int range;
+    if (enemy_attention_get(i, &x, &y, &z, &fy, &range)) {
+        *t = (AttnActor){ ATTN_ENEMY, i, x, y, z, fy, range };
+        return 1;
+    }
+    int e = 0;
+    while (enemy_attention_get(e, &x, &y, &z, &fy, &range)) e++;
+    i -= e;
     if (npc_attention_get(i, &x, &y, &z, &fy, &range)) {
         *t = (AttnActor){ ATTN_NPC, i, x, y, z, fy, range };
         return 1;
@@ -114,7 +123,7 @@ static void find_actor(const Attention *a, const Player *p, int scene, const Vie
     float best = 1e30f;
     AttnActor t;
     for (int i = 0; get_candidate(scene, i, &t); i++) {
-        if (same_actor(&t, &a->focus)) continue;
+        if (t.range < 0 || same_actor(&t, &a->focus)) continue;
         const float d = weighted_dist_sq(p, &t, a->focus.kind != ATTN_NONE);
         if (d < 0.0f || d >= best) continue;
         const float range = attention_ranges[t.range][0];
@@ -131,7 +140,11 @@ static void refresh(int scene, AttnActor *t)
     if (t->kind == ATTN_NONE) return;
     AttnActor c;
     for (int i = 0; get_candidate(scene, i, &c); i++) {
-        if (same_actor(&c, t)) { *t = c; return; }
+        if (same_actor(&c, t)) {
+            if (c.range < 0) break;     // no longer targetable
+            *t = c;
+            return;
+        }
     }
     t->kind = ATTN_NONE;
 }
@@ -282,9 +295,10 @@ int attention_camera_target(const Attention *a, float target[3])
 // ---- Drawing ---------------------------------------------------------------------
 
 // sAttentionColors primary colour by actor category: people (ACTORCAT_NPC)
-// are blue, signs (ACTORCAT_PROP) green.
+// are blue, enemies (ACTORCAT_ENEMY) yellow, signs (ACTORCAT_PROP) green.
 static rgb kind_color(int kind)
 {
+    if (kind == ATTN_ENEMY) return RGB15(31, 31, 0);
     return kind == ATTN_NPC ? RGB15(150 >> 3, 150 >> 3, 255 >> 3) : RGB15(0, 255 >> 3, 0);
 }
 

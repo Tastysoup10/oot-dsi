@@ -19,7 +19,6 @@
 #define ROCK_RANGE      400.0f  // breaks after flying this far
 #define ROCK_DAMAGE     8       // half a heart
 #define LINK_RADIUS     12.0f   // child Link's body cylinder
-#define LINK_HEIGHT     40.0f
 #define NUT_SPEED       10.0f
 #define NUT_VEL_Y       2.0f
 #define NUT_GRAVITY     -1.0f
@@ -41,6 +40,12 @@ typedef struct {
 static Projectile list[MAX_PROJECTILES];
 static int flash;
 static int nut_texture;
+
+void projectiles_textures_unload(void)
+{
+    if (nut_texture) glDeleteTextures(1, &nut_texture);
+    nut_texture = 0;
+}
 
 void projectiles_init(void)
 {
@@ -136,7 +141,7 @@ void projectiles_update(Player *p, int has_scene)
             // Against Link's body cylinder.
             const float dx = q->x - p->x, dz = q->z - p->z;
             if (dx * dx + dz * dz < (LINK_RADIUS + ROCK_RADIUS) * (LINK_RADIUS + ROCK_RADIUS) &&
-                q->y > p->y - ROCK_RADIUS && q->y < p->y + LINK_HEIGHT + ROCK_RADIUS) {
+                q->y > p->y - ROCK_RADIUS && q->y < p->body_top + ROCK_RADIUS) {
                 // The rock's own position, just behind where it touched,
                 // is where the hit comes from.
                 const PlayerHit hit = { .damage = ROCK_DAMAGE, .x = q->x - q->vx, .z = q->z - q->vz,

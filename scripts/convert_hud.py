@@ -43,7 +43,7 @@ HEARTS = ["gHeartFullTex", "gHeartThreeQuarterTex", "gHeartHalfTex", "gHeartQuar
 DIGIT_COLOR = (255, 255, 255)
 # Interface_DrawItemButtons: the C buttons' yellow.
 C_BUTTON_COLOR = (255, 240, 0)
-ICON_NAMES = ["gItemIconDekuStickTex", "gItemIconDekuNutTex"]
+ICON_NAMES = ["gItemIconDekuStickTex", "gItemIconDekuNutTex", "gItemIconOcarinaFairyTex", "gItemIconSlingshotTex"]
 
 
 def ds_texel(r, g, b, a, threshold=96):
@@ -111,7 +111,7 @@ def main():
 %s
 // C-button background (32x32).
 %s
-// Item icons (32x32): Deku Stick, Deku Nut.
+// Item icons (32x32): Deku Stick, Deku Nut, Fairy Ocarina.
 %s
 // Deku Nut drop texture (32x32), for a thrown nut.
 %s

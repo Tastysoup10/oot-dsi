@@ -32,6 +32,11 @@ typedef enum {
     PS_JUMP_SLASH,  // the jump attack, in the air (Player_Action_80844AF4)
     PS_SWIM,        // in deep water (see SwimMode)
     PS_THROW,       // throwing a Deku Nut (Player_Action_8084E604)
+    PS_OCARINA,     // playing the ocarina (Player_Action_8084E3C4)
+    PS_DOOR,        // going through a sliding door (Player_ActionHandler_1, PLAYER_DOORTYPE_SLIDING)
+    PS_CHEST,       // opening a treasure chest (Player_ActionHandler_2, link_demo_Tbox_open)
+    PS_GET_ITEM,    // holding up what was in it (link_demo_get_itemA)
+    PS_AIM,         // aiming the Slingshot in first person (CAM_MODE_AIM_CHILD)
 } PlayerState;
 
 typedef enum {
@@ -43,7 +48,8 @@ typedef enum {
 } SwimMode;
 
 // Items on the X button (the game's C buttons).
-typedef enum { ITEM_DEKU_STICK, ITEM_DEKU_NUT, ITEM_COUNT } PlayerItem;
+typedef enum { ITEM_DEKU_STICK, ITEM_DEKU_NUT, ITEM_OCARINA, ITEM_SLINGSHOT, ITEM_COUNT } PlayerItem;
+#define SEEDS_MAX 30        // the Bullet Bag Link gets with the Slingshot
 
 // An attack reaching Link: player_hit.
 typedef struct {
@@ -55,6 +61,21 @@ typedef struct {
 } PlayerHit;
 
 enum { PLAYER_HIT_IGNORED, PLAYER_HIT_BLOCKED, PLAYER_HIT_DAMAGED };
+
+// Damage types a weapon deals (collision_check.h DMG_*).
+#define PLAYER_DMG_DEKU_NUT     (1u << 0)
+#define PLAYER_DMG_DEKU_STICK   (1u << 1)
+#define PLAYER_DMG_SLASH_KOKIRI (1u << 8)
+#define PLAYER_DMG_JUMP_KOKIRI  (1u << 25)
+#define PLAYER_DMG_JUMP_MASTER  (1u << 27)
+
+// The melee weapon's colliders (meleeWeaponQuads): two crossed quads, each
+// swept from where the blade was on the previous step to where it is now.
+typedef struct {
+    int active;             // meleeWeaponState > 0
+    u32 dmg;                // PLAYER_DMG_* it deals
+    float quad[2][4][3];    // per quad: previous tip, previous base, tip, base (world)
+} PlayerWeapon;
 
 typedef enum {
     POSE_WAIT, POSE_MOVE, POSE_PARALLEL, POSE_CLIP,
@@ -166,6 +187,32 @@ typedef struct {
     int throw_request;  // set when the nut leaves the hand: projectile spawn (consumed by the caller)
     float throw_pos[3];
     int stick_broke;    // set when the stick breaks (consumed by the caller)
+    int ocarina_phase;  // 0 raising it, 1 playing, 2 lowering it
+    int ocarina_request;    // set when the ocarina is up: start free play (consumed by the caller)
+    int ocarina_done;       // set by the caller when playing has finished
+    int stick_fire;     // unk_860: game frames the Deku Stick has left to burn, 0 = not lit
+    float jump_x, jump_z, jump_y, jump_vel, jump_speed;  // the last jump's take-off (for measuring it)
+    int against_push;   // set by the caller: walking into a push block (it pushes; only A climbs it)
+    int camera_behind;  // set when the camera should start again behind Link (consumed by the caller)
+    int landed;         // set on landing (consumed by the caller), with the height fallen
+    float landed_fall;
+    int door_phase;     // 0 waiting for the door to open, 1 walking through
+    int door_open;      // set by the caller when the door is up
+    int door_done;      // set when Link has walked through (then he is back on the ground)
+    float door_x, door_z;   // where he walks to
+    u8 have[ITEM_COUNT];    // items Link owns (SELECT and the pause menu offer only these)
+    int get_item_up;    // set when he holds the item up (the caller shows its text)
+    int get_item_done;  // set by the caller when the text has closed
+    s16 aim_yaw, aim_pitch; // the Slingshot's aim (binary angles; pitch > 0 is up)
+    int shoot_request;  // set when a seed should fly (consumed by the caller)
+    int aim_cooldown;   // 60 Hz steps before the next shot
+
+    // Collision.
+    PlayerWeapon weapon;
+    float weapon_prev[2][2][3]; // last step's tip and base per quad
+    int weapon_prev_valid;
+    float body_top;     // top of the body cylinder (world y): the head plus 10
+    int hostile;        // set by the caller: locked onto an enemy (Player_CheckHostileLockOn)
 
     // Pose output.
     PoseKind pose_kind;
@@ -199,6 +246,29 @@ void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, fl
 // Direction of the D-pad relative to Link's facing, as
 // Player_ProcessControlStick: -1 none, 0 forward, 1 left, 2 back, 3 right.
 int player_stick_direction(const Player *p, s16 cam_yaw, u16 held);
+
+// Sliding doors: Link turns to `yaw`, waits for door_open, then walks to
+// (to_x, to_z) through the door's wall and sets door_done.
+void player_start_door(Player *p, s16 yaw, float to_x, float to_z);
+
+// The tip of the Deku Stick in his hand (world units); 0 if none is held.
+int player_stick_tip(const Player *p, float out[3]);
+
+// Set the Deku Stick alight (a torch's flame): it burns for `frames` game
+// frames (210 from unlit; lit again it is topped up to 200), then is used up.
+void player_light_stick(Player *p);
+
+// Treasure chests: Link stands at (x, z) facing `yaw` (in front of the chest,
+// facing into it) and lifts the lid; when the opening is over he holds the
+// item up (state PS_GET_ITEM, get_item_up set) until the caller sets
+// get_item_done.
+void player_start_chest(Player *p, float x, float z, s16 yaw);
+
+// The Slingshot's eye point and aim direction (unit vector) in first person.
+void player_aim_ray(const Player *p, float eye[3], float dir[3]);
+
+// Between Link's hands (sGetItemRefPos), where he holds an item up.
+void player_hands_point(const Player *p, float out[3]);
 
 u32 player_link_groups(const Player *p);
 const char *player_state_name(const Player *p);

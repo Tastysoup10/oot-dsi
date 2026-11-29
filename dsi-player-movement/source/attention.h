@@ -9,15 +9,15 @@
 // the next target (Attention_Update / Attention_Draw). No game code or assets
 // are included; the reticle and arrow shapes are drawn here.
 //
-// Targets are the townspeople (npc.c) and the signs (text.c) of the current
-// scene. L stands in for Z.
+// Targets are the enemies (enemy.c), the townspeople (npc.c) and the signs
+// (text.c) of the current scene. L stands in for Z.
 #ifndef OOT_DSI_ATTENTION_H
 #define OOT_DSI_ATTENTION_H
 
 #include <nds.h>
 #include "player.h"
 
-enum { ATTN_NONE, ATTN_NPC, ATTN_SIGN };
+enum { ATTN_NONE, ATTN_NPC, ATTN_SIGN, ATTN_ENEMY };
 
 typedef struct {
     int kind;           // ATTN_*

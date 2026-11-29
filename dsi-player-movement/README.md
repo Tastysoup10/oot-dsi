@@ -13,6 +13,10 @@ The controls follow child Link's controls in Ocarina of Time:
 | A while moving | Roll |
 | A standing still, sword or Deku Stick in hand | Put it away (after it has been out for 20 frames, as in the game) |
 | A facing a character or sign | Talk or read (the bottom screen shows "A: Speak" / "A: Check") |
+| A facing a sliding door (Deku Tree) | Open it and go through (the bottom screen shows "A: open the door") |
+| A in front of a treasure chest | Open it and hold up what is inside ("A: open the chest") |
+| A on a ladder or vines | Let go and drop |
+| Walking off an edge (not running) | Link catches the edge and hangs from it, or climbs down onto a ladder or vines below it |
 | A in a text box | Show the rest of the box, then go on; up/down and A pick a choice |
 | A against a ledge | Climb it at once; otherwise Link climbs after pushing against it for 6 frames |
 | B | Kokiri Sword slash; press again during the slash for the combo finisher. In the air (a jump or side hop) with the sword out: jump attack |
@@ -22,12 +26,15 @@ The controls follow child Link's controls in Ocarina of Time:
 | L + A + down | Backflip |
 | L + A (no direction or forward) | Jump attack with the sword or a Deku Stick in hand (outdoors); otherwise roll |
 | R (hold) | Deku Shield. Standing (nothing Z-targeted): Link stops and guards; the D-pad tilts the shield, and B stabs from behind it if the sword is drawn. While Z-targeting: he guards with his upper body and keeps strafing |
-| X | Use the item on X: take out the Deku Stick (then X swings it, B swaps it for the sword), or throw a Deku Nut |
-| SELECT | Put the other item on X (Deku Stick / Deku Nuts) |
+| X | Use the item on X: take out the Deku Stick (then X swings it, B swaps it for the sword), throw a Deku Nut, or play the Fairy Ocarina |
+| SELECT | Put the next item Link has on X (Deku Stick / Deku Nuts / Fairy Ocarina / Fairy Slingshot) |
+| Aiming the Slingshot (X) | First person: D-pad aims (Y held: finely), X shoots a seed, B or A puts it away |
+| Playing the ocarina | A = A note, D-pad = C-up / C-down / C-left / C-right, R / L = a semitone up / down, B = put it away |
 | A in deep water | Dive (hold A to swim further down) |
 | Touch screen | Test: throw a rock at Link from the direction touched (top of the screen = beyond Link) |
 | L (tap) | Centre the camera behind Link |
-| START | Exit |
+| START | Pause menu (see below) |
+| SELECT + START | Exit |
 
 There is no jump button, as in the original. In Kokiri Forest (when the scene has been generated), Link also:
 - jumps automatically when he runs off a ledge, and falls and lands when he walks off one
@@ -87,10 +94,10 @@ The root translation is scaled by 0.64, as the game does for child Link. A `.nds
 
 `python scripts/convert_scene.py --preview scene_preview.png`
 
-This writes `source/scene_model.h` (gitignored). By default it holds Kokiri Forest (`overworld/spot04`) and the six buildings it leads into (see [Buildings](#buildings)). Kokiri Forest contains:
+This writes `source/scene_model.h` and, for the 3D scenes, `nitrofs/scenes/spot04.bin` and `nitrofs/scenes/ydan.bin` (all gitignored). The `.bin` files go into the ROM's file system (NitroFS) and are read when Link enters the scene, so only one 3D scene is in memory at a time. By default the set is Kokiri Forest (`overworld/spot04`), the six buildings it leads into (see [Buildings](#buildings)) and the Deku Tree (see [The Deku Tree](#the-deku-tree)). Kokiri Forest contains:
 - all 3 rooms: 28 chunks split into 76 cullable clusters, 2,659 triangles
-- 61 textures, 125 KiB of VRAM bank B
-- the collision mesh: 1,661 solid polygons in a 256-unit grid
+- 62 textures, 77 KiB of VRAM: textures with at most 16 or 256 colours (most of them, as most are colour-indexed in the game) use the DS's paletted formats, which loses nothing and halves their size or better
+- the collision mesh: 1,661 solid polygons in a 128-unit grid, each with its bounding box
 - 42 static props (signs, rocks, fences and similar actors) baked into the room geometry, each with a collision cylinder
 - the entrance-0 spawn point and the daytime light settings
 - each collision polygon's wall type, so ladders and vines are recognised
@@ -116,7 +123,31 @@ When the header is present:
 - Animated materials: the segments the game fills in at runtime are supplied by the converter and the renderer. Segments `0x08` and `0x09` scroll their textures (the water and waterfalls) with the texture matrix, and `0x0A`/`0x0B` supply the environment colours.
 - The bottom screen shows the hardware polygon and vertex RAM use against the DS limits of 2048 and 6144. Kokiri Forest uses about 850–1550 polygons with Link included.
 
-Not converted yet: the skybox (the characters are in [Optional: townspeople](#optional-townspeople)), grass and bushes that can be cut, and room loading/unloading. All rooms are always resident. The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
+Not converted yet: the skybox (the characters are in [Optional: townspeople](#optional-townspeople)) and grass and bushes that can be cut. Kokiri Forest's three rooms are always drawn (rooms are only culled in dungeons). The fog distance and the water's scroll direction are approximations, tuned by eye against the original.
+
+## The Deku Tree
+
+`python scripts/convert_scene.py` converts the Deku Tree (`dungeons/ydan`) with the forest, and `python scripts/convert_music.py` its music (Inside the Deku Tree, `Sequence_28`, with Kokiri Forest's theme). Link walks in through the Deku Tree's open mouth in its meadow (BgTreemouth, placed open as after the Deku Tree has let him in), and back out through the entrance.
+
+- **The dungeon**: all 12 rooms, 4,638 triangles, 128 textures and 2,321 collision polygons. Ladders, vines and water work as in the forest.
+- **Animated textures**: each scene's draw config fills its display-list segments differently. In the Deku Tree only segment 0x09 scrolls (the water, slowly, `Scene_DrawConfigDekuTree`), 0x08 is the entrance texture, and its translucent surfaces use an environment colour of 128; Kokiri Forest's rules (two scrolling water segments) are no longer applied to it.
+- **Rooms**: as in the game only the room Link is in is drawn, plus the one beyond a room boundary he is near (`EnHoll`: crossing one changes the current room, `Actor_WorldToActorCoords`, as `EnHoll_HorizontalInvisible` and `EnHoll_VerticalInvisible` do) or behind a door that is open. The game keeps textures with each room, and so does the DS: only the shown rooms' textures are in VRAM (up to about 40 KiB a room), loaded a little before Link reaches a boundary or a door. The tree's 218 KiB of room textures would not fit together.
+- **Sliding doors** (`DoorShutter`): standing in front of a door and facing it, the bottom screen offers A to open it. Link turns to face through it, the door slides up 200 units, and he walks 120 units on through its wall (`Player_ActionHandler_1`). The camera stays behind him on the side he came from, as the game's door camera does. The door slides down behind him and the room on his side becomes the current one.
+- **Torches** (`ObjSyokudai`): golden, timed and wooden stands with the game's flame. The flame is two scrolling textures combined (`gEffFire1DL`); the DS cannot combine two textures, so the converter bakes 8 frames of the combination. Holding a Deku Stick's tip in a lit torch's flame sets it alight (`Player_UpdateBurningDekuStick`): it burns for 210 game frames (topped up at a torch), then is used up; water puts it out. A burning stick lights unlit torches; timed ones burn for their time unless all of their group are lit, which sets their switch flag.
+- **Spider webs** (`BgYdanSp`): the floor webs and wall webs have their collision meshes, placed with the actor's rotation (the game's `DynaPoly`, which the scene collision now supports for moving actors). A floor web breaks when Link lands on it after a fall of more than 750 units within 80 of its middle (dropping from the third floor), and he falls on through into the basement's water. A burning Deku Stick burns either kind away.
+- **Treasure chests** (`EnBox`): big and small, with the dungeon's contents: the Fairy Slingshot, the dungeon map, the compass and recovery hearts. In front of a chest and facing it (`EnBox_WaitOpen`), A opens it: Link plays the chest-opening animation (`clink_demo_Tbox_open`) while the lid swings open on its hinge (the lid's roll is taken from the chest's opening animation), then holds the item up (`link_demo_get_itemA`, the item turning above his hands as `Player_DrawGetItemImpl` draws it) while the item's message shows. The camera looks from his side while the chest opens and turns round to face him while he holds the item. Opened chests stay open.
+- **The Fairy Slingshot**: the chest gives it with 30 Deku Seeds. On X, X raises it and the view goes to Link's eyes (`CAM_MODE_AIM_CHILD`), with a sight in the middle; X shoots a seed, which flies 80 units a frame and drops at the end (`EnArrow`, `ARROW_SEED`) and stops at walls. The HUD and the pause menu show it and the seeds left.
+- **Switches** (`ObjSwitch`): floor switches sink when Link stands on them and set their switch flag (once, or toggling); the eye switch closes when a seed hits it from the front and sets its flag (the toggling silver one opens again on the next hit). The basement's floor switch lights the golden torch beside it and burns the web hiding a chest, as in the game.
+- **Barred doors** (`DoorShutter_SetupDoor`): seen from its back room a door keeps its type, so it is barred, with its bars sliding in, until its switch flag is set (room 4's eye switch, room 6's two torches, the compass room's torch) or its room is cleared of enemies. The Deku Tree's enemies are not in yet, so its rooms count as cleared.
+- **Platforms**, as moving collision that carries Link with it:
+  - Room 2's falling platform (`ObjLift`): standing on it, it shakes after a moment and drops (gravity 0.6, up to 15 a frame), carrying Link down into the room below; it breaks just above the floor and stays gone.
+  - The falling ladder (`BgYdanMaruta`): a seed hitting it makes it shake and drop 280, so Link can climb out of that room.
+  - The compass room's floor switch raises the three platforms across the gap (`BgYdanHasi`, 120 up for 260 frames, then back down).
+  - Room 5: the platform sliding to and fro on the water (165 either way, bobbing), the spinning spiked log that knocks Link back, and the underwater switch that lowers the water 47 for 600 frames.
+- **Push blocks** (`ObjOshihiki`): walking into a block's side pushes it 20 units at a time (A climbs it instead); it stops at walls, steps onto slightly higher floor, and falls when pushed off an edge. The basement's block (`ObjMakeoshihiki`) stays put once it has landed where it belongs.
+- **Switch and treasure flags** are kept while Link is in the dungeon, so burnt webs stay gone and opened chests stay open.
+
+Not done yet: the enemies (Skulltulas, Deku Babas, Deku Scrubs, Gohma Larvae, Gohma); Link's pushing animation (he walks into the block) and the falling platform's fragments; showing the map and compass (they are collected, but the pause menu's map page still shows Kokiri Forest); the Slingshot hitting enemies, and aiming it while Z-targeting; the chest-opening fanfare and sound effects; the bounce of a floor web Link walks on; the boss room (its exit does nothing); Navi's hints, the grass, and the torches' light.
 
 ### Buildings
 
@@ -239,7 +270,7 @@ Kokiri Forest's water is only about 48 deep at most, so dives are short.
 ## Items
 
 The X button stands in for a C button, and SELECT changes its item. The item and its count are drawn on the top screen with the game's icon, C-button background and digits.
-- **Deku Stick** (10): X takes it out. Link then uses the "long weapon" stance, walk, run and side steps (`PLAYER_ANIMTYPE_3`), with the stick in his closed left fist; the converter attaches the stick with the transform `Player_PostLimbDrawGameplay` uses. X swings it (always the forward slash, combo included), B swaps it for the sword, A puts it away. A swing that reaches a wall breaks it, using one up (`func_80842AC4`).
+- **Deku Stick** (10): X takes it out (the pause menu's Select Item page also puts items on X). Link then uses the "long weapon" stance, walk, run and side steps (`PLAYER_ANIMTYPE_3`), with the stick in his closed left fist; the converter attaches the stick with the transform `Player_PostLimbDrawGameplay` uses. X swings it (always the forward slash, combo included), B swaps it for the sword, A puts it away. A swing that reaches a wall breaks it, using one up (`func_80842AC4`).
 - **Deku Nuts** (20): X throws one outdoors (`func_8083C61C`, `link_normal_light_bom`; the nut leaves his hand on frame 3). It flies in an arc and bursts in a flash when it hits the ground or a wall. The nut's flight is an approximation: the decompilation checkout this was written against does not include `EnArrow`, which flies it.
 
 Generate the HUD textures from the repository root:
@@ -247,6 +278,62 @@ Generate the HUD textures from the repository root:
 `python scripts/convert_hud.py`
 
 This writes `source/hud_model.h` (gitignored). Without it the HUD is not drawn and the thrown nut is a plain shape.
+
+## Enemies: the Withered Deku Baba
+
+Generate the enemies from the repository root:
+
+`python scripts/convert_enemies.py`
+
+This writes `source/enemy_model.h` (gitignored) with the Deku Baba head (its skeleton, jaws and chomp animation), the stem segments, the leaves, the Deku Stick it drops, and the five Withered Deku Babas (`EnKarebaba`) in the Deku Tree's meadow (Kokiri Forest's daytime layer). Without it there are no enemies.
+
+`EnKarebaba` follows the decompilation, once per 20 Hz game frame, drawn between its last two states:
+- **Buried** at scale 0.005 until Link comes within 200 (and 30 up or down). It then rises 60 on its stem while spinning, and chomps.
+- **Upright** for 40 frames, then **spins** its head in a circle for 40, and so on. If Link goes more than 240 from its root, it sinks back.
+- **Hits**: the head's collider hurts Link by half a heart (it can bounce off the shield) and pushes him aside. Following the decompilation's cylinders, the upright head sits 58-60 above the ground, above child Link's body cylinder (his head plus 10), so on level ground it only reaches him while it is buried or rising.
+- **Dying**: only the Kokiri Sword cuts it, slashes or the jump attack (`(DMG_SWORD | DMG_BOOMERANG) & ~DMG_JUMP_MASTER`). A Deku Stick doesn't, and a buried plant is hard. The head flies back, bursts when it lands, and leaves a Deku Stick that Link picks up by walking within 50 (it blinks away after 200 frames). The plant grows back after another 200.
+- It is drawn as the game draws it: head, three stem segments hanging back from it, and the leaves at the root. The game darkens it with black fog (`func_80026230`) for the withered look; the DS darkens its material colours by the same amount.
+
+**Weapon hits**: Link's sword now has the game's colliders. Two crossed quads run along the blade from the left hand (`Player_CalcMeleeWeaponTipPositions`: the Kokiri Sword is 3000 model units, a Deku Stick 5000, plus 1200), each swept from the last step's position to this one's. They are active only on each attack's frames from `D_80854190` (the slash 1-4, the combo 0-5, the jump attack from frame 7 of the leap and frames 1-2 of the landing). The hand's position comes from the same limb transforms the renderer uses, computed on the CPU. Link's body cylinder runs from his feet to 10 above his head (80% as tall while shielding), and the test rocks use it too.
+
+**Z-targeting** finds enemies first, as `sAttentionCategorySearchOrder` does, with the yellow enemy arrow and reticle. While locked onto one, Link's hit reactions use the lock-on variants, and running doesn't save him from flinching.
+
+Not done yet: the battle stances, movement and camera of the hostile lock-on (Link uses the friendly ones), the leaf and fragment effects, the shadow, the sounds, the sword glancing off the buried plant, and the get-item display for the stick.
+
+## The Fairy Ocarina
+
+Generate its sounds, songs and staff from the repository root (it reads the songs' notes from the decompilation checkout next to this repository, `../oot-reference`, which `scripts/setup_reference.sh` makes):
+
+`python scripts/convert_ocarina.py`
+
+This writes `source/ocarina_model.h` (gitignored). Without it the ocarina is silent and shows no staff. Link starts with the ocarina (in the game Saria gives it to him); it is on the Select Item page in its slot and can be put on X there, or with SELECT.
+- **Playing** (`Player_Action_8084E3C4`): X raises it (`link_normal_okarina_start`, then `okarina_swing`) with the ocarina in Link's right hand, and the camera turns round to face him. B lowers it again (`okarina_end`).
+- **Notes** (`AudioOcarina_PlayControllerInput`): A plays D4, C-down F4, C-right A4, C-left B4 and C-up D5; R raises the note a semitone and L (the game's Z) lowers it. A note sounds while its button is held, with the instrument sequence 0 uses for Link's ocarina (Soundfont 0 instrument 52, velocity 115; the game writes the instrument number minus one to the ocarina channel, so the default ocarina is the table's first entry), mixed over the music, which is turned down while Link plays.
+- **The staff** (`Message_DrawMain`): the note-staff box, the treble clef, and the last eight notes as button icons at their heights, A blue and the C buttons yellow.
+- **Songs** (`AudioOcarina_CheckSongsWithoutMusicStaff`): when the last notes played end with one of the twelve songs, exactly (a note raised or lowered with R or L does not count), the notes flash, the music stops and the song plays back from the game's own song data (`sOcarinaSongNotes`), with the instrument its fanfare uses (Soundfont 0 instrument 53). Then Link lowers the ocarina. All twelve songs are recognised, as if Link had learned them; the bottom screen names the song.
+
+Not done yet: the songs' effects (warps, rain, day and night...), the warp songs' orchestral fanfares (they play as the ocarina melody alone; their sequences use drums and need about 450 KB of samples), bending notes with the stick, teaching songs, and the ocarina's other instruments.
+
+## Pause menu
+
+START opens OOT's pause menu ("kaleido scope"); START again closes it. Generate its textures from the repository root:
+
+`python scripts/convert_pause.py`
+
+This writes `source/pause_model.h` (gitignored): the four pages' backgrounds (English titles), the item and equipment icons and names, the cursor, the info panel, the ammo digits, the world map (16 colours) with its clouds, and Kokiri Forest's marker and names, in the DS's paletted texture formats (178 KB). Without it, START does nothing.
+
+How it follows the decompilation (`z_kaleido_scope.c`, `z_kaleido_item.c`, `z_kaleido_equipment.c`, `z_kaleido_map.c`, `z_kaleido_setup.c`):
+- **The box**: the four pages stand around the centre, Select Item at -z, Map at +x, Quest Status at +z and Equipment at -x, each 93.55 out and scaled 0.78, seen from 64 away through a 60� view. Each page is its 3x5 grid of 80x32 tiles, shaded with the page's colour gradient (`sPageBgColor*`).
+- **Opening**: the view starts on the Map page and scrolls left onto Select Item in 16 steps, while the pages fold up from their lower edges over 8 steps and fade in. Closing folds them back down. The menu runs at 30 Hz, like the game's (`R_UPDATE_RATE` 2).
+- **Turning pages**: R goes right and L left (the game's R and Z). The eye moves in a straight line to the next page's viewpoint in 16 steps (`sPageSwitchEyeDx/Dz`).
+- **Select Item**: the 6x4 grid with the Deku Sticks and Deku Nuts and their counts (grey when empty, green when full). The D-pad moves the yellow cursor between items, the item under it is drawn larger, and its name shows in the info panel. X (the C button) puts it on X, and an outline marks the item on X.
+- **Equipment**: the Kokiri Sword, Deku Shield, Kokiri Tunic and Kokiri Boots, each marked as equipped, with the blue cursor and their names. Link stands in the frame on the left, drawn with his 3D model where the game shows a pre-rendered image of him.
+- **Map**: the world map, with clouds over every area not visited yet. Kokiri Forest's point pulses, with its "Current Position" box and its name.
+- **Quest Status**: the page and its empty frames (nothing collected yet).
+- **Behind the pages**: a still of the game. The game captures the frame into a buffer; the DS does the same with display capture into VRAM C, shown as the 3D engine's rear plane, with the depth plane in VRAM D pushed to the far plane. In a pre-rendered room the room's own background stays. The game is frozen while the menu is open, and the music plays on.
+- **Texture memory**: the menu needs about 178 KB of textures, and the game uses most of the 256 KB. While it is open, the scene's, the people's, the enemies', the nut's and the ocarina staff's textures are unloaded (Link's stay, for the Equipment page), and they are uploaded again when it closes, with VRAM C and D locked so the still is not overwritten.
+
+Not done yet: the save prompt (B), the dungeon map, equipping and unequipping (there is only one of each), the item names' language, the C-button icons on the page edges, songs, and the menu sounds.
 
 ## Optional: talking and signs
 
@@ -277,7 +364,7 @@ Not yet: what happens after a choice (the speaker's reaction), item icons and so
 
 `python scripts/convert_music.py --preview-wav extracted/kokiri_preview.wav`
 
-This writes `source/music_model.h` (gitignored). The default is Kokiri Forest's theme (`Sequence_60`, `NA_BGM_KOKIRI`).
+This writes the songs into the ROM's file system, `nitrofs/music/song0.bin` and `song1.bin`, and `source/music_model.h` with their count (all gitignored): by default Kokiri Forest's theme (`Sequence_60`, `NA_BGM_KOKIRI`) and Inside the Deku Tree (`Sequence_28`, `NA_BGM_INSIDE_DEKU_TREE`). Only the current scene's song is in memory: the song changes before a new scene is read, so Kokiri Forest's 846 KB of samples are freed in the dungeon. That keeps the program at about 1.8 MB and leaves room for the dungeon in DS mode's 4 MB. Each scene plays its own (the game's `SCENE_CMD_SOUND_SETTINGS`): the dungeon's theme in the Deku Tree, the forest's elsewhere.
 
 - **The converter**
   - Rebuilds the sequence's bytecode from the disassembly in the extraction.
@@ -296,13 +383,13 @@ This writes `source/music_model.h` (gitignored). The default is Kokiri Forest's 
 - **Voices**: a note gives its channel back as soon as it is silent. When all 16 channels are busy, the quietest voice is taken, preferring ones already releasing. With the correct envelope timing, Kokiri Forest peaks at 16 voices, and the few notes that are cut are nearly silent.
 - **Mixing**: the DS mixer clips once the channels together exceed one full-volume channel. Kokiri Forest's mix peaks at about 2.7× that, so every voice is scaled by `MIX_GAIN` (0.38).
 
-Tested on DSi hardware, where it sounds right. In melonDS it can sound rough; set its audio interpolation to Cubic and its bit depth to 16-bit.
+Tested on DSi hardware with Kokiri Forest's theme, where it sounds right; the Deku Tree's theme is not yet tested there. In melonDS it can sound rough; set its audio interpolation to Cubic and its bit depth to 16-bit.
 
-Not reproduced yet: vibrato, reverb, portamento, drums (Kokiri Forest uses none), and the game's note-priority rules. Only one sequence is converted at a time, and it plays everywhere. The ROM grows to about 1.5 MB with the samples; converting them to IMA-ADPCM would shrink them about 4x.
+Not reproduced yet: vibrato, reverb, portamento, drums (neither song uses them), and the game's note-priority rules. The new song starts at once when Link enters a scene, without the game's fade. The ROM grows to about 1.6 MB with the samples; converting them to IMA-ADPCM would shrink them about 4x.
 
 ## Performance
 
-The DS ARM9 has no FPU, so CPU time matters. Measured in melonDS 1.1 in DS mode (67 MHz) in Kokiri Forest at the spawn point, one frame takes about 12-16 ms against a 16.7 ms budget (the previous commit measured the same, so the 5 ms recorded here earlier no longer holds), and with the camera close to Link it can exceed the budget and drop to 30 fps. DSi mode doubles the CPU clock:
+The DS ARM9 has no FPU, so CPU time matters. In the Deku Tree a frame takes about 4-8 ms: its hall stacks several floors in the same place, so collision checks reject polygons by their bounding boxes first, in 128-unit grid cells, and push against each wall once (this also made Kokiri Forest's collision cheaper). Measured in melonDS 1.1 in DS mode (67 MHz) in Kokiri Forest at the spawn point, one frame takes about 12-16 ms against a 16.7 ms budget (the previous commit measured the same, so the 5 ms recorded here earlier no longer holds), and with the camera close to Link it can exceed the budget and drop to 30 fps. DSi mode doubles the CPU clock:
 - Every scene and Link batch is pre-built at startup as a packed geometry-command list (`source/gxlist.h`): texture coordinates, colours or normals, vertices, and Link's per-vertex matrix restores. Each list is drawn with one `glCallList` DMA instead of thousands of register writes from C.
 - The bottom-screen text is printed once. Its status lines are refreshed every 6 frames with integer formatting.
 - Simulation runs in fixed 60 Hz steps. If a frame ever overruns, extra steps catch up, so speed, turning and animation don't slow down with the frame rate.
@@ -319,6 +406,25 @@ The first status line shows DS/DSi mode, CPU time per frame, fps, and the number
 - `AUTOPLAY_TEST=5` test rocks: a hit, a block, a hit from behind, a jump attack, a block while Z-targeting, then hits until Link dies and comes back
 - `AUTOPLAY_TEST=6` walks into the stream, swims, dives, and climbs out on the far bank
 - `AUTOPLAY_TEST=7` takes out a Deku Stick, swings it, puts it away, then throws two Deku Nuts
+- `AUTOPLAY_TEST=8` walks up to a Withered Deku Baba in the meadow, locks on, cuts it down and picks up its stick
+- `AUTOPLAY_TEST=9` opens the pause menu, puts Deku Nuts on X, turns through the four pages and closes it
+- `AUTOPLAY_TEST=10` puts the ocarina on X, raises it and plays Saria's Song, which is recognised and played back
+- `AUTOPLAY_TEST=11` starts at the Deku Tree's entrance and walks to the web in the middle of the hall
+- `AUTOPLAY_TEST=12` opens the hall's second-floor door and walks through into room 1
+- `AUTOPLAY_TEST=13` lights a Deku Stick at a torch (with `AUTOPLAY_SUB=1`: lights an unlit torch with a burning one)
+- `AUTOPLAY_TEST=14` burns the web over the basement door with a burning Deku Stick, then goes through the door
+- `AUTOPLAY_TEST=15` drops from the third floor's height onto the hall's web, breaks it and falls into the basement
+- `AUTOPLAY_TEST=16` walks from the meadow into the Deku Tree's mouth, then back out to the forest
+- `AUTOPLAY_TEST=17` opens the Slingshot's chest, reads its text, puts it on X, aims and shoots
+- `AUTOPLAY_TEST=18` shoots room 4's eye switch, which takes the bars off the door below it
+- `AUTOPLAY_TEST=19` steps on the basement's floor switch, which lights a torch and burns a web (with `AUTOPLAY_SUB=1`: opens the small chest there and gets a recovery heart)
+- `AUTOPLAY_TEST=20` runs off the porch of Link's house; the bottom screen shows the jump's take-off lift and speed, the distance covered and the drop (it matches the game's numbers: 7.5 up at 5.5, about 154 units for the 179-unit drop)
+- `AUTOPLAY_TEST=21` jumps the 110-unit gap on the Deku Tree hall's second floor: the running jump falls a little short, and Link catches the far ledge and climbs up, as in the game
+- `AUTOPLAY_TEST=22` walks slowly off the porch of Link's house: Link turns round and climbs down onto the ladder below, climbs down a little and lets go with A
+- `AUTOPLAY_TEST=23` rides room 2's falling platform down (with `AUTOPLAY_SUB=1`: shoots down the ladder above that room)
+- `AUTOPLAY_TEST=24` stands on the compass room's floor switch and watches the platforms rise
+- `AUTOPLAY_TEST=25` pushes room 5's block south
+- `AUTOPLAY_TEST=26` pushes the basement's block along its ledge until it drops into the water
 
 ## Build and test
 
@@ -330,8 +436,8 @@ Tested on DSi hardware with the generated headers: the controls, camera and came
 
 ## Not yet implemented
 
-- Player: the other items (slingshot, boomerang, bombs, ocarina...), lighting a Deku Stick, the spin attack, magic, and sound effects for all of the above
-- Enemies, and the hostile lock-on and battle camera
+- Player: the other items (boomerang, bombs...), the spin attack, magic, and sound effects for all of the above
+- Enemies other than the Withered Deku Baba, the hostile lock-on's stances and battle camera, and enemy effects
 - Navi, and the lock-on and other sound effects
-- The skybox, cuttable grass and bushes, and room loading/unloading
-- Areas beyond Kokiri Forest and its buildings, and music other than the Kokiri Forest theme
+- The skybox, and cuttable grass and bushes
+- The Deku Tree's enemies and boss (see [The Deku Tree](#the-deku-tree)), and areas beyond Kokiri Forest, its buildings and the Deku Tree

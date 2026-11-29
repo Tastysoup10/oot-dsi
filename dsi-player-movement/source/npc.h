@@ -46,6 +46,9 @@ int npc_available(void);
 // Upload the characters' textures and build their display lists. Call after
 // link_model_init(), with texture VRAM mapped. Returns 0 if memory ran out.
 int npc_init(void);
+// Free and re-upload the textures (while the pause menu is open).
+void npc_textures_unload(void);
+int npc_textures_load(void);
 // Activate the characters placed in scene `scene` (stand them on the floor and
 // give them collision cylinders).
 void npc_set_scene(int scene);

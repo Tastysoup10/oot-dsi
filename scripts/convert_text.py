@@ -185,7 +185,10 @@ def main():
     signs = []
     for folder, index in convert_npcs.SCENES:
         signs += parse_signs(root, folder, index)
-    wanted = sorted({t for t in convert_npcs.all_talk_ids() if t} | {s["text"] for s in signs})
+    # The messages of the items the Deku Tree's chests hold (sGetItemTable):
+    # the Slingshot, the dungeon map, the compass, a recovery heart.
+    item_messages = {0x0030, 0x0066, 0x0067, 0x0055}
+    wanted = sorted({t for t in convert_npcs.all_talk_ids() if t} | {s["text"] for s in signs} | item_messages)
     unknown, encoded, missing = set(), {}, []
     queue = list(wanted)
     while queue:

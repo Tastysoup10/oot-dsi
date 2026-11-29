@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: CC0-1.0
 // Sequenced music player for the DSi prototype.
 //
-// Plays an OOT music sequence converted locally by scripts/convert_music.py
-// (source/music_model.h, gitignored) on the DS sound hardware: timed note
-// events played with the game's instrument samples, envelopes and release
-// rates. Without the generated header the functions do nothing.
+// Plays OOT music sequences converted locally by scripts/convert_music.py on
+// the DS sound hardware: timed note events played with the game's instrument
+// samples, envelopes and release rates. Each song is a file in the ROM's file
+// system (nitrofs/music/, gitignored), loaded when it starts playing, so only
+// the current scene's song is in memory; source/music_model.h (gitignored)
+// says how many there are. Without them the functions do nothing.
 #ifndef OOT_DSI_MUSIC_H
 #define OOT_DSI_MUSIC_H
 
@@ -41,11 +43,37 @@ typedef struct {
     u8 instrument;
 } MusicEvent;
 
+// A loaded song (nitrofs/music/song<n>.bin, in MUSIC_SONG_* order).
+typedef struct {
+    const MusicEvent *events;
+    int event_count;
+    int loop_start_tick, loop_end_tick, loop_first_event;   // loop start -1: does not loop
+    const MusicSample *samples;
+    const MusicInstrument *instruments;
+    const MusicEnvelope *envelopes;
+} MusicSong;
+
+enum { MUSIC_SONG_KOKIRI_FOREST, MUSIC_SONG_DEKU_TREE };
+
 int music_available(void);
 void music_start(void);
+// Play song `song` (MUSIC_SONG_*) from its start, unless it is already the
+// one playing: the previous song is freed and the new one read from NitroFS
+// (needs nitroFSInit). The ocarina's solo voices carry on.
+void music_play(int song);
 // Advance by n 60 Hz frames (call once per frame with the number of frames
 // that passed, so music keeps time even if the game drops a frame).
 void music_update(int frames);
 int music_voices_active(void);
+
+// Notes outside the sequence (the ocarina): play `sample` at OOT semitone
+// `semitone` (39 = middle C) with an envelope and release rate, at gain
+// 0-1. They hold until released. Returns a handle, or -1.
+int music_voice_start(const MusicSample *sample, const MusicEnvelope *envelope, int release, int semitone,
+                      float gain);
+void music_voice_release(int handle);
+// The sequence's own voices are scaled by this (0-1), as the game lowers
+// the music while the ocarina is out and stops it for a song's fanfare.
+void music_set_duck(float level);
 
 #endif

@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Convert OOT scenes from a local ZeldaRET extraction into a libnds header.
+"""Convert OOT scenes from a local ZeldaRET extraction for the DSi prototype.
 
-Reads scenes from `extracted/<version>/assets/scenes/...` and writes one
-header for the dsi-player-movement prototype. The default set is Kokiri Forest
-(`spot04`) and the six buildings it leads into.
+Reads scenes from `extracted/<version>/assets/scenes/...` and writes a header
+for the dsi-player-movement prototype plus one file per 3D scene for its
+NitroFS (the cartridge's file system), loaded when Link enters that scene.
+The default set is Kokiri Forest (`spot04`), the six buildings it leads into
+and the Deku Tree (`ydan`).
 
-For the 3D scene (Kokiri Forest, whose rooms are cullable meshes):
+For 3D scenes (Kokiri Forest, the Deku Tree: rooms of cullable meshes), in
+nitrofs/scenes/<name>.bin:
   * every room's mesh chunks (bounding sphere + opaque/translucent triangle
     batches) with vertex colours or normals and texture coordinates,
-  * textures as DS direct-colour (A1BGR5) images.
+  * textures in the DS's 16- and 256-colour paletted formats when they have
+    few enough colours (most are colour-indexed in the game too), otherwise
+    direct colour (A1BGR5),
+  * the collision mesh and its grid;
+and in the header, the transition actors (doors and room boundaries) that
+decide which rooms are shown.
 
 For pre-rendered scenes (the houses and the shop, `RoomShapeImageSingle`):
   * the background JPEG, scaled to 256x192, as the DS rear-plane colour,
@@ -22,13 +30,14 @@ For every scene:
   * the exit list, resolved to (scene, spawn) within the converted set,
   * the daytime environment light settings.
 
-The generated header contains Nintendo's game data. It is gitignored and must
-never be committed. This script contains no game data.
+The generated header and scene files contain Nintendo's game data. They are
+gitignored and must never be committed. This script contains no game data.
 
 Usage:
   python scripts/convert_scene.py [--extracted extracted/ntsc-1.2]
       [--scenes overworld/spot04,indoors/link_home,...]
-      [--out dsi-player-movement/source/scene_model.h] [--preview preview.png]
+      [--out dsi-player-movement/source/scene_model.h]
+      [--nitrofs dsi-player-movement/nitrofs] [--preview preview.png]
 """
 import argparse
 import math
@@ -46,12 +55,13 @@ from convert_link_child import (  # noqa: E402
 import scene_tools  # noqa: E402
 
 VTX_BUFFER = 32
-GRID_SHIFT = 8           # collision grid cells are 256 world units
+GRID_SHIFT = 7           # collision grid cells are 128 world units
 DAY_LIGHT_SETTING = 1    # outdoor scenes: 0 dawn, 1 day, 2 dusk, 3 night (indoor ones have one)
 
-# The scenes converted by default: Kokiri Forest and the buildings it leads to.
+# The scenes converted by default: Kokiri Forest, the buildings it leads to and
+# the Deku Tree. NPC and enemy placements refer to scenes by index: append.
 DEFAULT_SCENES = ["overworld/spot04", "indoors/link_home", "shops/kokiri_shop", "indoors/kokiri_home",
-                  "indoors/kokiri_home3", "indoors/kokiri_home4", "indoors/kokiri_home5"]
+                  "indoors/kokiri_home3", "indoors/kokiri_home4", "indoors/kokiri_home5", "dungeons/ydan"]
 # Entrance names (ENTR_<SCENE>_<spawn>[_<layer>]) to scene folders, from the
 # decompilation's scene table.
 ENTRANCE_SCENES = {
@@ -68,6 +78,92 @@ PRERENDER_FAR = 64.0
 PRERENDER_BIAS = 2.0      # world units the depth is pushed back (Link's feet on the floor)
 FLOOR_NY = 0.5           # normal.y above this is a floor
 CEILING_NY = -0.8        # normal.y below this is a ceiling; between is a wall
+
+# Texture formats (SceneTexture.format)
+FMT_DIRECT, FMT_A5I3, FMT_PAL256, FMT_PAL16 = 0, 1, 2, 3
+TEXEL_BYTES = {FMT_DIRECT: 2, FMT_A5I3: 1, FMT_PAL256: 1, FMT_PAL16: 0.5}
+DS_COLOR0_TRANSPARENT = 1 << 29
+# Transition actors (SceneTransition.kind)
+TRANSITION_KINDS = {"ACTOR_DOOR_SHUTTER": 0, "ACTOR_EN_HOLL": 1, "ACTOR_EN_DOOR": 2}
+
+# ---- Actor objects --------------------------------------------------------------
+# Models the actors in dungeon.c draw (dungeon.h DUNGEON_MODEL_*, same order),
+# with the actors' draw scale (their init chains), whether they are
+# translucent, and the actor that needs them; then FLAME_FRAMES flame frames
+# (for torches). Every 3D scene's file has the same slots, as chunks of room
+# MODEL_ROOM (textures kept in VRAM with the scene); a model the scene's
+# actors do not use is an empty chunk.
+DUNGEON_MODELS = [
+    (["gDTDungeonDoor1DL"], 1.0, False, "ACTOR_DOOR_SHUTTER"),   # DOORSHUTTER_GFX_DEKU_TREE_1
+    (["gDTDungeonDoor2DL"], 1.0, False, "ACTOR_DOOR_SHUTTER"),   # DOORSHUTTER_GFX_DEKU_TREE_2
+    (["gGoldenTorchDL"], 1.0, False, "ACTOR_OBJ_SYOKUDAI"),      # ObjSyokudai (scale 1)
+    (["gTimedTorchDL"], 1.0, False, "ACTOR_OBJ_SYOKUDAI"),
+    (["gWoodenTorchDL"], 1.0, False, "ACTOR_OBJ_SYOKUDAI"),
+    (["gDTWebFloorDL"], 0.1, True, "ACTOR_BG_YDAN_SP"),          # BgYdanSp (scale 0.1)
+    (["gDTWebWallDL"], 0.1, True, "ACTOR_BG_YDAN_SP"),
+    (["gDekuTreeMouthDL"], 1.0, False, "ACTOR_BG_TREEMOUTH"),    # BgTreemouth (scale 1)
+    # EnBox: big chests at scale 0.01, small ones 0.005 (EnBox_Init); the
+    # front on the root limb, the sides and lid on the hinged limb.
+    (["gTreasureChestChestFrontDL"], 0.01, False, "ACTOR_EN_BOX"),
+    (["gTreasureChestChestSideAndLidDL"], 0.01, False, "ACTOR_EN_BOX"),
+    (["gTreasureChestChestFrontDL"], 0.005, False, "ACTOR_EN_BOX"),
+    (["gTreasureChestChestSideAndLidDL"], 0.005, False, "ACTOR_EN_BOX"),
+    # ObjSwitch (scale 0.1): floor switches (once, toggle), the silver eye
+    # switch with its eye open, half closed and closed (segment 0x08).
+    (["gFloorSwitch1DL"], 0.1, False, "ACTOR_OBJ_SWITCH"),
+    (["gFloorSwitch3DL"], 0.1, False, "ACTOR_OBJ_SWITCH"),
+    (["gEyeSwitch2DL"], 0.1, False, "ACTOR_OBJ_SWITCH", {"seg_tex": {0x08: "gEyeSwitchSilverOpenTex"}}),
+    (["gEyeSwitch2DL"], 0.1, False, "ACTOR_OBJ_SWITCH", {"seg_tex": {0x08: "gEyeSwitchSilverHalfTex"}}),
+    (["gEyeSwitch2DL"], 0.1, False, "ACTOR_OBJ_SWITCH", {"seg_tex": {0x08: "gEyeSwitchSilverClosedTex"}}),
+    (["gDoorMetalBarsDL"], 1.0, False, "ACTOR_DOOR_SHUTTER"),    # DoorShutter's bars
+    # Items held up from chests (Player_DrawGetItemImpl: scale 0.2).
+    (["gGiSlingshotDL"], 0.2, False, "ACTOR_EN_BOX"),
+    (["gGiDungeonMapDL"], 0.2, False, "ACTOR_EN_BOX"),
+    (["gGiCompassDL", "gGiCompassGlassDL"], 0.2, False, "ACTOR_EN_BOX"),
+    (["gGiRecoveryHeartDL"], 0.2, False, "ACTOR_EN_BOX"),
+    # A slingshot seed in flight (EnArrow_Draw: gEffSparklesDL at 0.01 x 50).
+    (["gEffSparklesDL"], 0.5, True, "*"),
+    # Platforms: ObjLift (scale 0.1), BgYdanHasi's sliding platform (0.15 x
+    # 0.1 x 0.15), its three rising platforms and the water surface (0.1),
+    # BgYdanMaruta's falling ladder and spiked log (0.1), and the push block
+    # (ObjOshihiki, small: 0.1; the silver texture tinted (110, 86, 40) in the
+    # Deku Tree).
+    (["gCollapsingPlatformDL"], 0.1, False, "ACTOR_OBJ_LIFT"),
+    (["gDTSlidingPlatformDL"], (0.15, 0.1, 0.15), False, "ACTOR_BG_YDAN_HASI"),
+    (["gDTRisingPlatformsDL"], 0.1, False, "ACTOR_BG_YDAN_HASI"),
+    (["gDTWaterPlaneDL"], 0.1, True, "ACTOR_BG_YDAN_HASI"),
+    (["gDTFallingLadderDL"], 0.1, False, "ACTOR_BG_YDAN_MARUTA"),
+    (["gDTRollingSpikeTrapDL"], 0.1, False, "ACTOR_BG_YDAN_MARUTA"),
+    (["gPushBlockDL"], 0.1, False, ("ACTOR_OBJ_OSHIHIKI", "ACTOR_OBJ_MAKEOSHIHIKI"),
+     {"seg_tex": {0x08: "gPushBlockSilverTex"}, "env": (110 / 255.0, 86 / 255.0, 40 / 255.0), "env_a": 1.0}),
+]
+FLAME_FRAMES = 8
+MODEL_ROOM = 15
+# Collision meshes of dynamic actors (dungeon.h DUNGEON_COL_*): object, name,
+# scale, the actor that needs it.
+DUNGEON_COLLISION = [("object_ydan_objects", "gDTWebFloor", 0.1, "ACTOR_BG_YDAN_SP"),
+                     ("object_ydan_objects", "gDTWebWall", 0.1, "ACTOR_BG_YDAN_SP"),
+                     ("object_spot04_objects", "gDekuTreeMouth", 1.0, "ACTOR_BG_TREEMOUTH"),
+                     ("object_box", "gTreasureChest", 0.01, "ACTOR_EN_BOX"),
+                     ("object_box", "gTreasureChest", 0.005, "ACTOR_EN_BOX"),
+                     # a floor switch up: scale 0.1, 0.165 high (ObjSwitch_FloorUpInit)
+                     ("gameplay_dangeon_keep", "gFloorSwitch", (0.1, 0.165, 0.1), "ACTOR_OBJ_SWITCH"),
+                     ("object_d_lift", "gCollapsingPlatform", 0.1, "ACTOR_OBJ_LIFT"),
+                     ("object_ydan_objects", "gDTSlidingPlatform", (0.15, 0.1, 0.15), "ACTOR_BG_YDAN_HASI"),
+                     ("object_ydan_objects", "gDTRisingPlatforms", 0.1, "ACTOR_BG_YDAN_HASI"),
+                     ("object_ydan_objects", "gDTFallingLadder", 0.1, "ACTOR_BG_YDAN_MARUTA"),
+                     ("gameplay_dangeon_keep", "gPushBlock", 0.1, ("ACTOR_OBJ_OSHIHIKI", "ACTOR_OBJ_MAKEOSHIHIKI"))]
+# Actors dungeon.c places (SceneActor.kind).
+DUNGEON_ACTORS = {"ACTOR_OBJ_SYOKUDAI": 0, "ACTOR_BG_YDAN_SP": 1, "ACTOR_BG_TREEMOUTH": 2, "ACTOR_EN_BOX": 3,
+                  "ACTOR_OBJ_SWITCH": 4, "ACTOR_OBJ_LIFT": 5, "ACTOR_BG_YDAN_HASI": 6, "ACTOR_BG_YDAN_MARUTA": 7,
+                  "ACTOR_OBJ_OSHIHIKI": 8, "ACTOR_OBJ_MAKEOSHIHIKI": 9}
+
+
+def needed(need, present):
+    """An actor's model or mesh is wanted: one of its actors is placed."""
+    if need == "*":
+        return True
+    return any(n in present for n in (need if isinstance(need, tuple) else (need,)))
 
 # Batch kinds (SceneBatch.kind)
 KIND_OPAQUE, KIND_CUTOUT, KIND_TRANSLUCENT, KIND_DECAL = 0, 1, 2, 3
@@ -125,6 +221,7 @@ class SceneConverter:
         self.cylinders = []      # prop colliders: (x, y, z, radius, height)
         self.prop_count = 0
         self._index = None
+        self.segments = SCENE_SEGMENTS.get(scene_dir.name, {})
 
     def find(self, name):
         """Path of an extracted .inc.c by symbol name: the scene's own files
@@ -165,16 +262,34 @@ class SceneConverter:
         if re.search(r"\.i[48]\.png$", hits[0].name):
             # Intensity textures: the N64 uses the intensity as alpha too.
             pixels = [(r, g, b, r) for r, g, b, a in pixels]
-        entry = {"name": name, "w": w, "h": h, "pixels": pixels}
+        entry = {"name": name, "w": w, "h": h, "pixels": pixels, "color0": 0}
         if alpha_mode == 2 and intensity:
             # DS A5I3: bits 0-2 index a grey ramp, bits 3-7 are alpha (0-31),
             # so soft edges fade out as they do with N64 blending.
-            entry["fmt"] = 1
+            entry["fmt"] = FMT_A5I3
             entry["bytes"] = [((a * 31 + 127) // 255) << 3 | (r >> 5) for r, g, b, a in pixels]
         else:
-            entry["fmt"] = 0
-            entry["words"] = [(0x8000 if (alpha_mode == 0 or a >= 128) else 0) |
-                              ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3) for r, g, b, a in pixels]
+            # Paletted when the texture has at most 256 colours (in RGB555,
+            # so this loses nothing): 1 or 1/2 byte per texel instead of 2.
+            # Transparent texels become colour 0, drawn transparent.
+            cols = [None if (alpha_mode != 0 and a < 128) else ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3)
+                    for r, g, b, a in pixels]
+            has_t = 1 if None in cols else 0
+            uniq = sorted(set(c for c in cols if c is not None))
+            if len(uniq) + has_t <= 256:
+                index = {c: i + has_t for i, c in enumerate(uniq)}
+                idx = [0 if c is None else index[c] for c in cols]
+                entry["palette"] = ([0] if has_t else []) + uniq
+                entry["color0"] = has_t
+                if len(entry["palette"]) <= 16:
+                    entry["fmt"] = FMT_PAL16
+                    entry["bytes"] = [idx[i] | (idx[i + 1] << 4) for i in range(0, len(idx), 2)]
+                else:
+                    entry["fmt"] = FMT_PAL256
+                    entry["bytes"] = idx
+            else:
+                entry["fmt"] = FMT_DIRECT
+                entry["words"] = [(0x8000 if c is not None else 0) | (c or 0) for c in cols]
         self.textures[key] = len(self.texture_data)
         self.texture_data.append(entry)
         return self.textures[key]
@@ -186,6 +301,10 @@ class SceneConverter:
                  "lit": False, "texgen": False, "cull": CULL_BACK, "mode": ["G_RM_AA_ZB_OPA_SURF"],
                  "scale_s": 0xFFFF, "scale_t": 0xFFFF, "cms": "G_TX_WRAP", "cmt": "G_TX_WRAP",
                  "shift_s": 0, "shift_t": 0, "uls": 0, "ult": 0, "tlut": None, "scroll": 0, "xform": None}
+        if self.segments.get("tex"):
+            state["seg_tex"] = dict(self.segments["tex"])
+        if translucent_pass and "xlu_env" in self.segments:
+            state["env"], state["env_a"] = (128 / 255.0,) * 3, self.segments["xlu_env"] / 255.0
         state.update(overrides or {})
         buf = [None] * VTX_BUFFER
         current = {}
@@ -260,6 +379,8 @@ class SceneConverter:
                     batch["verts"].extend(tri)
             elif macro in ("gsDPLoadTextureBlock", "gsDPLoadTextureBlock_4b"):
                 state["tex"] = args[0]
+                if args[0].startswith("0x") and (num(args[0]) >> 24) in state.get("seg_tex", {}):
+                    state["tex"] = state["seg_tex"][num(args[0]) >> 24]
                 rest = args[6:] if macro == "gsDPLoadTextureBlock" else args[5:]
                 state["cms"], state["cmt"] = rest[0], rest[1]
                 state["shift_s"] = 0 if "NOLOD" in rest[4] else num(rest[4])
@@ -307,14 +428,12 @@ class SceneConverter:
             elif macro == "gsSPDisplayList":
                 if args[0].startswith("0x"):
                     # Segments the scene draw config fills in each frame
-                    # (Scene_DrawConfigKokiriForest): 0x08/0x09 scroll the
-                    # render tile (fast / slow water), 0x0A/0x0B set the
-                    # environment colour to grey 128 with alpha 128 / 50.
+                    # (SCENE_SEGMENTS).
                     seg = num(args[0]) >> 24
-                    if seg in SEGMENT_SCROLL:
-                        state["scroll"] = SEGMENT_SCROLL[seg]
-                    elif seg in SEGMENT_ENV:
-                        state["env"], state["env_a"] = (128 / 255.0,) * 3, SEGMENT_ENV[seg] / 255.0
+                    if seg in self.segments.get("scroll", {}):
+                        state["scroll"] = self.segments["scroll"][seg]
+                    elif seg in self.segments.get("env", {}):
+                        state["env"], state["env_a"] = (128 / 255.0,) * 3, self.segments["env"][seg] / 255.0
                     continue
                 self._run(parse_dl(read_inc(self.find(args[0]))), buf, state, args[0], current)
             elif macro == "gsSPEndDisplayList":
@@ -357,7 +476,7 @@ class SceneConverter:
         is drawn with the normal depth test."""
         lifted = 0
         for b in batches:
-            soft = b["tex"] >= 0 and self.texture_data[b["tex"]]["fmt"] == 1
+            soft = b["tex"] >= 0 and self.texture_data[b["tex"]]["fmt"] == FMT_A5I3
             if not (b["kind"] == KIND_DECAL or (b["kind"] == KIND_TRANSLUCENT and soft)):
                 continue
             vs = b["verts"]
@@ -403,12 +522,179 @@ class SceneConverter:
                                 "count": len(parts), "room": room_index})
 
 
+def add_dungeon_models(conv, root, present):
+    """Append the actors' models (and the baked torch flame) as chunks of
+    room MODEL_ROOM, empty for actors not in `present`. Returns the index of
+    the first one."""
+    first_chunk = len(conv.chunks)
+
+    def add_chunk(batches):
+        pts = [v["pos"] for b in batches for v in b["verts"]] or [(0, 0, 0)]
+        lo = [min(q[i] for q in pts) for i in range(3)]
+        hi = [max(q[i] for q in pts) for i in range(3)]
+        centre = tuple(int((lo[i] + hi[i]) / 2) for i in range(3))
+        radius = int(max(math.sqrt(sum((q[i] - centre[i]) ** 2 for i in range(3))) for q in pts)) + 1
+        first = len(conv.batches)
+        conv.batches.extend(batches)
+        conv.chunks.append({"c": centre, "r": radius, "first": first, "count": len(batches), "room": MODEL_ROOM})
+
+    for entry in DUNGEON_MODELS:
+        dls, scale, translucent, need = entry[:4]
+        overrides = entry[4] if len(entry) > 4 else None
+        sx, sy, sz = scale if isinstance(scale, tuple) else (scale,) * 3
+        batches = []
+        for b in (conv.convert_dl(dls, translucent, overrides) if needed(need, present) else []):
+            if not b["verts"]:
+                continue
+            b = dict(b)
+            b["verts"] = [dict(v, pos=(int(round(v["pos"][0] * sx)), int(round(v["pos"][1] * sy)),
+                                       int(round(v["pos"][2] * sz)))) for v in b["verts"]]
+            batches.append(b)
+        add_chunk(batches)
+    flames = flame_textures(root) if "ACTOR_OBJ_SYOKUDAI" in present else [None] * FLAME_FRAMES
+    for frame, entry in enumerate(flames):
+        if entry is None:
+            add_chunk([])
+            continue
+        conv.texture_data.append(entry)
+        tex = len(conv.texture_data) - 1
+        # gEffFireVtx (8000 x 16000) at ObjSyokudai's flame scale 0.0027:
+        # a quad 21.6 wide and 43.2 tall standing on its base.
+        w, h = 10.8, 43.2
+        corners = [((-w, 0.0), (0, 64)), ((w, h), (32, 0)), ((-w, h), (0, 0)), ((w, 0.0), (32, 64))]
+        verts = [{"pos": (int(round(x * 16)) / 16.0, y, 0), "u": u, "v": t, "c": (255, 255, 255)}
+                 for (x, y), (u, t) in (corners[i] for i in (0, 1, 2, 0, 3, 1))]
+        for v in verts:      # positions are integers; keep the quad's shape
+            v["pos"] = (int(round(v["pos"][0])), int(round(v["pos"][1])), 0)
+        add_chunk([{"tex": tex, "flags": 0, "kind": KIND_TRANSLUCENT, "cull": CULL_NONE, "lit": False,
+                    "alphas": [1.0], "rgb": (255, 255, 255), "verts": verts, "scroll": 0}])
+    return first_chunk
+
+
+def flame_textures(root):
+    """ObjSyokudai's flame (gEffFire1DL): the fire shape (gEffFire2Tex) and
+    the scrolling noise (gEffFire1Tex) combined as the display list's
+    combiner does, I = clamp(shape + (noise - 1) / 2), drawn with colour
+    (255, 255 I, 0) and alpha I. Baked into FLAME_FRAMES frames of the
+    noise's scroll as A5I3 textures with a red-to-yellow palette."""
+    base = root / "assets" / "objects" / "gameplay_keep"
+    _, _, shape = png_decode(base / "gEffFire2Tex.i8.png")      # 32 x 64
+    _, _, noise = png_decode(base / "gEffFire1Tex.i4.png")      # 32 x 128
+    palette = [(round(31 * i / 7) << 5) | 31 for i in range(8)]  # R 31, G 0..31
+    out = []
+    for f in range(FLAME_FRAMES):
+        off = f * 128 // FLAME_FRAMES
+        pixels, data = [], []
+        for t in range(64):
+            for u in range(32):
+                a = shape[t * 32 + u][0] / 255.0
+                n = noise[((t + off) % 128) * 32 + u][0] / 255.0
+                i = max(0.0, min(1.0, a + (n - 1.0) * 0.5))
+                data.append((round(i * 31) << 3) | round(i * 7))
+                pixels.append((255, int(255 * i), 0, int(255 * i)))
+        out.append({"name": "flame%d" % f, "w": 32, "h": 64, "pixels": pixels, "color0": 0,
+                    "fmt": FMT_A5I3, "bytes": data, "palette": palette})
+    return out
+
+
+def parse_object_collision(root, obj, base, scale):
+    """An object's collision mesh (e.g. gDTWebFloorCol), scaled (a number,
+    or x, y, z factors): (vtx, polys). Normals and plane distances are
+    recomputed from the scaled triangles, facing as the original normals."""
+    d = root / "assets" / "objects" / obj
+    vtx, polys, _ = parse_collision(d, base)
+    sx, sy, sz = scale if isinstance(scale, tuple) else (scale,) * 3
+    fv = [(v[0] * sx, v[1] * sy, v[2] * sz) for v in vtx]
+    vtx = [tuple(int(round(c)) for c in v) for v in fv]
+    for poly in polys:
+        a, b, c = (fv[j] for j in poly["v"])
+        e1 = [b[i] - a[i] for i in range(3)]
+        e2 = [c[i] - a[i] for i in range(3)]
+        n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]
+        ln = math.sqrt(sum(x * x for x in n)) or 1.0
+        n = [x / ln for x in n]
+        if sum(n[i] * poly["n"][i] for i in range(3)) < 0:
+            n = [-x for x in n]
+        poly["n"] = tuple(n)
+        poly["ns"] = tuple(int(x * 32767) for x in n)
+        poly["dist"] = int(round(-(n[0] * a[0] + n[1] * a[1] + n[2] * a[2])))
+    return vtx, polys
+
+
+def chest_lid(root):
+    """EnBox's lid for child Link (gTreasureChestAnim_000128): the hinge
+    (limb 1's joint, model units), the hinge limb's fixed yaw and its roll
+    on every frame of the opening."""
+    d = root / "assets" / "objects" / "object_box"
+    hinge = tuple(num(v) for v in re.search(
+        r"\{\s*" + NUM + r",\s*//\s*x\s*" + NUM + r",\s*//\s*y\s*" + NUM + r",\s*//\s*z\s*\},\s*//\s*jointPos",
+        read_inc(d / "gTreasureChestLimbs_060047A4_StandardLimb.inc.c")).groups())
+    frames = [num(v) for v in re.findall(NUM + r",\s*//\s*\d+",
+                                         read_inc(d / "gTreasureChestAnim_000128_06000000_FrameData.inc.c"))]
+    joints = [tuple(num(v) for v in m.groups()) for m in re.finditer(
+        r"\{\s*" + NUM + r",\s*//\s*x\s*" + NUM + r",\s*//\s*y\s*" + NUM + r",\s*//\s*z\s*\}",
+        read_inc(d / "gTreasureChestAnim_000128_06000108_JointIndices.inc.c"))]
+    header = read_inc(d / "gTreasureChestAnim_000128.inc.c")
+    count = num(re.search(NUM + r",\s*//\s*frameCount", header).group(1))
+    static_max = num(re.search(NUM + r",\s*//\s*staticIndexMax", header).group(1))
+
+    def value(index, f):
+        return frames[index] if index < static_max else frames[index + f]
+    # entry 0 is the root translation; entry k + 1 limb k's rotation.
+    yaw = value(joints[2][1], 0)
+    roll = [value(joints[3][2], f) for f in range(count)]
+    return hinge, yaw, roll
+
+
+def scene_actor_names(scene_dir):
+    """Every actor in the main layer's rooms and transition actor list."""
+    names = set()
+    for f in sorted(scene_dir.glob("*ActorEntryList.inc.c")):     # rooms' and TransitionActorEntryList
+        if "AltHeaders" not in f.name:
+            names.update(re.findall(r"(ACTOR_\w+)", read_inc(f)))
+    return names
+
+
+def parse_dungeon_actors(scene_dir):
+    """The main layer's actors the dungeon module handles:
+    (room, kind, x, y, z, rot x, y, z, params)."""
+    out = []
+    for f in sorted(scene_dir.glob("*_room_*_ActorEntryList.inc.c")):
+        if "AltHeaders" in f.name:
+            continue
+        room = int(re.search(r"_room_(\d+)_", f.name).group(1))
+        for m in re.finditer(r"(ACTOR_\w+),\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM +
+                             r"\s*\},\s*//\s*pos\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM +
+                             r"\s*\},\s*//\s*rot\s*" + NUM + r"\s*(?:/\*[^*]*\*/)?\s*,\s*//\s*params", read_inc(f)):
+            kind = DUNGEON_ACTORS.get(m.group(1))
+            if kind is not None:
+                out.append((room, kind) + tuple(num(g) for g in m.groups()[1:7]) + (num(m.group(8)) & 0xFFFF,))
+        # ObjSwitch params are written as OBJSWITCH_PARAMS(...) /* 0x.... */.
+        for m in re.finditer(r"ACTOR_OBJ_SWITCH,\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM +
+                             r"\s*\},\s*//\s*pos\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM +
+                             r"\s*\},\s*//\s*rot\s*OBJSWITCH_\w*\([^)]*\)\s*/\*\s*(0x[0-9A-Fa-f]+)\s*\*/", read_inc(f)):
+            out.append((room, DUNGEON_ACTORS["ACTOR_OBJ_SWITCH"]) + tuple(num(g) for g in m.groups()[:6]) +
+                       (num(m.group(7)) & 0xFFFF,))
+    return out
+
+
 CLUSTER_SIZE = 800  # world units per cluster cell in x and z (child Link is ~45 tall)
 DECAL_LIFT = 3      # world units the paths are raised off the ground (see lift_decals)
 
-# Scene_DrawConfigKokiriForest segments (see the gsSPDisplayList handler).
-SEGMENT_SCROLL = {0x08: 1, 0x09: 2}   # SceneBatch.scroll: 1 fast (10/frame), 2 slow (1/frame)
-SEGMENT_ENV = {0x0A: 128, 0x0B: 50}   # environment alpha
+# What each scene's draw config (z_scene_table.c) puts in the segments its
+# display lists call or load from: "scroll" segments scroll the render tile
+# (SceneBatch.scroll: 1 fast, 10 a frame; 2 slow, 1 a frame), "env" ones set
+# the environment colour to grey 128 with the given alpha, "tex" ones are a
+# texture, and "xlu_env" is the environment alpha set for the translucent
+# pass as a whole.
+SCENE_SEGMENTS = {
+    # Scene_DrawConfigKokiriForest: fast and slow water, and two alphas.
+    "spot04": {"scroll": {0x08: 1, 0x09: 2}, "env": {0x0A: 128, 0x0B: 50}},
+    # Scene_DrawConfigDekuTree: 0x09 scrolls slowly (the water), the
+    # translucent pass has environment (128, 128, 128, 128), and 0x08 is the
+    # entrance texture (the daytime one).
+    "ydan": {"scroll": {0x09: 2}, "tex": {0x08: "gDekuTreeDayEntranceTex"}, "xlu_env": 128},
+}
 
 
 def prop_for(actor, params):
@@ -491,13 +777,15 @@ def split_into_clusters(batches):
     return out
 
 
-def parse_collision(scene_dir):
-    col_file = sorted(scene_dir.glob("*_Col.inc.c"))[0]
-    base = col_file.name[:-len("_Col.inc.c")]
+def parse_collision(scene_dir, base=None):
+    """A scene's collision mesh, or with `base` an object's (base + "VtxList"...)."""
+    if base is None:
+        col_file = sorted(scene_dir.glob("*_Col.inc.c"))[0]
+        base = col_file.name[:-len("Col.inc.c")]
     vtx = [tuple(num(g) for g in m.groups()) for m in re.finditer(
-        r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\}", read_inc(scene_dir / (base + "_VtxList.inc.c")))]
+        r"\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM + r"\s*\}", read_inc(scene_dir / (base + "VtxList.inc.c")))]
     polys = []
-    text = read_inc(scene_dir / (base + "_PolyList.inc.c"))
+    text = read_inc(scene_dir / (base + "PolyList.inc.c"))
     # The vertex flags may be numbers or COLPOLY_IGNORE_* names.
     pat = (r"(\d+),\s*//\s*type\s*\{\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),\s*//\s*0\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),"
            r"\s*//\s*1\s*COLPOLY_VTX\((\d+),\s*([^)]*)\),\s*//\s*2\s*\},\s*//\s*vtxData\s*\{\s*"
@@ -525,7 +813,7 @@ def parse_collision(scene_dir):
         raise SystemExit("collision: parsed %d of %d polygons" % (matched, count))
     # Wall type of each surface type (SURFACETYPE0's WALL_TYPE_n): 2 = ladder,
     # 4 = climbable (vines), others as in D_80119D90.
-    surface_text = read_inc(scene_dir / (base + "_SurfaceTypes.inc.c"))
+    surface_text = read_inc(scene_dir / (base + "SurfaceTypes.inc.c"))
     wall_types = [int(w) for w in re.findall(r"SURFACETYPE0\([^)]*?WALL_TYPE_(\d+)", surface_text, re.S)]
     # Exit index (1-based into the scene's exit list; 0 = none).
     exit_index = [int(e) for e in re.findall(
@@ -568,75 +856,14 @@ def rows(vals, per=24, fmt="%d"):
     return "\n".join("    " + ", ".join(fmt % x for x in vals[k:k + per]) + "," for k in range(0, len(vals), per))
 
 
-def render_section(conv):
-    """Mesh, textures and clusters of the 3D scene (one per header)."""
-    vlines, blines, clines = [], [], []
-    for b in conv.batches:
-        b["first"] = len(vlines)
-        for v in b["verts"]:
-            vlines.append("    {%d, %d, %d, %d, %d, %d, %d, %d}," % (
-                v["pos"][0], v["pos"][1], v["pos"][2], to_t16(v["u"]), to_t16(v["v"]),
-                v["c"][0], v["c"][1], v["c"][2]))
-        alpha = sum(b["alphas"]) / len(b["alphas"]) if b["alphas"] else 1.0
-        a31 = 31 if b["kind"] in (KIND_OPAQUE, KIND_CUTOUT) else max(1, min(30, round(alpha * 31)))
-        blines.append("    {%2d, 0x%05X, %d, %d, %d, %2d, %3d, %3d, %3d, %5d, %5d, %d}," % (
-            b["tex"], b["flags"], b["kind"], b["cull"], 1 if b["lit"] else 0, a31,
-            b["rgb"][0], b["rgb"][1], b["rgb"][2], b["first"], len(b["verts"]), b["scroll"]))
-    for c in conv.chunks:
-        clines.append("    {%d, %d, %d, %d, %d, %d, %d}," % (c["c"] + (c["r"], c["first"], c["count"], c["room"])))
-    ttext, ttable = [], []
-    for i, t in enumerate(conv.texture_data):
-        if t["fmt"] == 1:
-            data, ctype, fmt = t["bytes"], "u8", "0x%02X"
-        else:
-            data, ctype, fmt = t["words"], "u16", "0x%04X"
-        ttext.append("static const %s scene_tex_%d[%d] __attribute__((aligned(4))) = { // %s\n%s\n};" % (
-            ctype, i, len(data), t["name"], rows(data, 16, fmt)))
-        ttable.append("    {scene_tex_%d, %d, %d, %d}," % (i, t["w"], t["h"], t["fmt"]))
-    ramp = ", ".join("0x%04X" % ((g << 10) | (g << 5) | g) for g in (round(i * 31 / 7) for i in range(8)))
-    return """#define SCENE_CHUNK_COUNT %d
-#define SCENE_BATCH_COUNT %d
-#define SCENE_VERTEX_COUNT %d
-#define SCENE_TEXTURE_COUNT %d
-#define SCENE_TRI_COUNT %d
-
-%s
-
-// Grey ramp used by every A5I3 (format 1) texture.
-static const u16 scene_a5i3_palette[8] __attribute__((aligned(4))) = { %s };
-
-static const SceneTexture scene_textures[SCENE_TEXTURE_COUNT] = {
-    // pixels, width, height, format (0 direct A1BGR5, 1 A5I3)
-%s
-};
-
-static const SceneVertex scene_vertices[SCENE_VERTEX_COUNT] = {
-    // x, y, z (world units), u, v (t16), colour (unlit) or normal (lit)
-%s
-};
-
-static const SceneBatch scene_batches[SCENE_BATCH_COUNT] = {
-    // texture, wrap/flip bits, kind, cull, lit, alpha, r, g, b, first vertex, count, scroll
-%s
-};
-
-static const SceneChunk scene_chunks[SCENE_CHUNK_COUNT] = {
-    // centre x, y, z, radius, first batch, batch count, room
-%s
-};
-""" % (len(conv.chunks), len(conv.batches), len(vlines), len(conv.texture_data), len(vlines) // 3,
-       "\n\n".join(ttext), ramp, "\n".join(ttable), "\n".join(vlines), "\n".join(blines), "\n".join(clines))
+def poly_box(vtx, poly):
+    """Bounding box of a collision polygon: min x, y, z, max x, y, z."""
+    pts = [vtx[j] for j in poly["v"]]
+    return tuple(min(q[i] for q in pts) for i in range(3)) + tuple(max(q[i] for q in pts) for i in range(3))
 
 
-def words(data):
-    data = bytes(data) + b"\0" * (-len(data) % 4)
-    return list(struct.unpack("<%dI" % (len(data) // 4), data))
-
-
-def scene_section(k, sc):
-    """Collision, spawns, exits and (pre-rendered) background of scene k.
-    Returns (arrays text, SceneDef initialiser, stats)."""
-    vtx, polys, poly_total = sc["col"]
+def collision_grid(vtx, polys):
+    """2D grid over x/z: (min x, min z, width, height, cell starts, polygon list)."""
     xs = [v[0] for v in vtx]
     zs = [v[2] for v in vtx]
     minx, minz = min(xs) - 1, min(zs) - 1
@@ -654,15 +881,125 @@ def scene_section(k, sc):
         starts.append(len(flat))
         flat.extend(c)
     starts.append(len(flat))
-    if len(flat) > 65535 or len(polys) > 65535:
+    if len(flat) > 65535 or len(polys) > 65535 or len(vtx) > 65535:
         raise SystemExit("collision grid too large for u16 indices")
-    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d, %d, %d}," % (
-        poly["v"] + poly["ns"] + (poly["dist"], poly["wall"], 1 if poly["nocam"] else 0, poly["exit"]))
-        for poly in polys]
+    return minx, minz, gw, gh, starts, flat
+
+
+def write_scene_file(path, conv, sc):
+    """A 3D scene's meshes, textures and collision as one little-endian file
+    (layout: SceneFileHeader in scene.c). Returns (bytes, texture VRAM bytes,
+    palette bytes)."""
+    vtx, polys, _ = sc["col"]
+    minx, minz, gw, gh, starts, flat = collision_grid(vtx, polys)
+    palettes, pal_index = [], {}
+
+    def palette_id(colors):
+        key = tuple(colors)
+        if key not in pal_index:
+            pal_index[key] = len(palettes)
+            palettes.append(key)
+        return pal_index[key]
+    ramp = [(g << 10) | (g << 5) | g for g in (round(i * 31 / 7) for i in range(8))]
+    # Rooms each texture is drawn in: the game keeps textures with their
+    # room, and so does the DS (only the shown rooms' are in VRAM).
+    rooms_of = [0] * len(conv.texture_data)
+    for c in conv.chunks:
+        for b in conv.batches[c["first"]:c["first"] + c["count"]]:
+            if b["tex"] >= 0:
+                rooms_of[b["tex"]] |= 1 << c["room"]
+    textures = []
+    for t in conv.texture_data:
+        if t["fmt"] == FMT_DIRECT:
+            data, pal = struct.pack("<%dH" % len(t["words"]), *t["words"]), -1
+        elif t["fmt"] == FMT_A5I3:
+            data, pal = bytes(t["bytes"]), palette_id(t.get("palette", ramp))
+        else:
+            data, pal = bytes(t["bytes"]), palette_id(t["palette"])
+        textures.append((data, t["w"], t["h"], t["fmt"], t["color0"], pal))
+
+    verts, batches, first = bytearray(), bytearray(), 0
+    for b in conv.batches:
+        for v in b["verts"]:
+            verts += struct.pack("<8h", v["pos"][0], v["pos"][1], v["pos"][2], to_t16(v["u"]), to_t16(v["v"]),
+                                 v["c"][0], v["c"][1], v["c"][2])
+        alpha = sum(b["alphas"]) / len(b["alphas"]) if b["alphas"] else 1.0
+        a31 = 31 if b["kind"] in (KIND_OPAQUE, KIND_CUTOUT) else max(1, min(30, round(alpha * 31)))
+        flags = b["flags"]
+        if b["tex"] >= 0 and conv.texture_data[b["tex"]]["color0"]:
+            flags |= DS_COLOR0_TRANSPARENT
+        if first + len(b["verts"]) > 65535:
+            raise SystemExit("too many vertices for u16 batch offsets")
+        batches += struct.pack("<hxxIBBBBBBBxHHBxxx", b["tex"], flags, b["kind"], b["cull"], 1 if b["lit"] else 0,
+                               a31, b["rgb"][0], b["rgb"][1], b["rgb"][2], first, len(b["verts"]), b["scroll"])
+        first += len(b["verts"])
+    chunks = b"".join(struct.pack("<4hHHBx", *(c["c"] + (c["r"], c["first"], c["count"], c["room"])))
+                      for c in conv.chunks)
+    col_vtx = b"".join(struct.pack("<3h", *v) for v in vtx)
+    col_polys = b"".join(struct.pack("<3H3hhBBBx6h", *(poly["v"] + poly["ns"] + (
+        poly["dist"], poly["wall"], 1 if poly["nocam"] else 0, poly["exit"]) + poly_box(vtx, poly))) for poly in polys)
+
+    meshes = sc.get("meshes", [])
+    mesh_data = []
+    for mvtx, mpolys in meshes:
+        mesh_data.append((len(mvtx), len(mpolys), b"".join(struct.pack("<3h", *v) for v in mvtx),
+                          b"".join(struct.pack("<3H3hhBBBx6h", *(q["v"] + q["ns"] + (
+                              q["dist"], q["wall"], 1 if q["nocam"] else 0, 0) + poly_box(mvtx, q))) for q in mpolys)))
+    HEADER = "<4sHHHHHHIIIIIhhHHBBH9I2I"
+    out = bytearray(struct.calcsize(HEADER))
+
+    def section(data):
+        while len(out) % 4:
+            out.append(0)
+        pos = len(out)
+        out.extend(data)
+        return pos
+    tex_table_at = section(bytes(16 * len(textures)))
+    pal_table_at = section(bytes(8 * len(palettes)))
+    offsets = [tex_table_at, pal_table_at, section(verts), section(batches), section(chunks), section(col_vtx),
+               section(col_polys), section(struct.pack("<%dH" % len(starts), *starts)),
+               section(struct.pack("<%dH" % len(flat), *flat))]
+    mesh_table_at = section(bytes(12 * len(mesh_data)))
+    for i, (nv, np_, vb, pb) in enumerate(mesh_data):
+        struct.pack_into("<HHII", out, mesh_table_at + 12 * i, nv, np_, section(vb), section(pb))
+    for i, pal in enumerate(palettes):
+        at = section(struct.pack("<%dH" % len(pal), *pal))
+        struct.pack_into("<IHxx", out, pal_table_at + 8 * i, at, len(pal))
+    for i, (data, w, h, fmt, color0, pal) in enumerate(textures):
+        at = section(data)
+        struct.pack_into("<IHHBBhHxx", out, tex_table_at + 16 * i, at, w, h, fmt, color0, pal, rooms_of[i])
+    model_first = sc.get("model_first", len(conv.chunks))
+    rooms = max([c["room"] for c in conv.chunks if c["room"] != MODEL_ROOM] or [0]) + 1
+    if rooms > MODEL_ROOM:
+        raise SystemExit("too many rooms for the texture room masks")
+    struct.pack_into(HEADER, out, 0, b"OSC2", len(textures), len(palettes), len(conv.batches), len(conv.chunks),
+                     len(vtx), rooms, first, first // 3, len(polys), len(starts), len(flat), minx, minz, gw, gh,
+                     GRID_SHIFT, len(conv.chunks) - model_first, model_first, *offsets, mesh_table_at, len(mesh_data))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+    vram = sum(int(t["w"] * t["h"] * TEXEL_BYTES[t["fmt"]]) for t in conv.texture_data)
+    return len(out), vram, sum(len(p) * 2 for p in palettes)
+
+
+def words(data):
+    data = bytes(data) + b"\0" * (-len(data) % 4)
+    return list(struct.unpack("<%dI" % (len(data) // 4), data))
+
+
+def scene_section(k, sc):
+    """Collision, spawns, exits and (pre-rendered) background of scene k.
+    Returns (arrays text, SceneDef initialiser, stats)."""
+    vtx, polys, poly_total = sc["col"]
+    minx, minz, gw, gh, starts, flat = collision_grid(vtx, polys)
+    in_file = "render" in sc      # a 3D scene: its collision is in its NitroFS file
+    pp = ["    {{%d, %d, %d}, %d, %d, %d, %d, %d, %d, %d, 0, {%d, %d, %d}, {%d, %d, %d}}," % (
+        poly["v"] + poly["ns"] + (poly["dist"], poly["wall"], 1 if poly["nocam"] else 0, poly["exit"]) +
+        poly_box(vtx, poly)) for poly in polys]
     cyl = sc["cylinders"]
     pre = "s%d_" % k
-    text = """// ---- Scene %d: %s ----
-// Collision: %d of %d polygons (entity-passable ones dropped).
+    text = "// ---- Scene %d: %s ----\n" % (k, sc["name"])
+    if not in_file:
+        text += """// Collision: %d of %d polygons (entity-passable ones dropped).
 static const s16 %scol_vtx[%d][3] = {
 %s
 };
@@ -676,12 +1013,25 @@ static const u16 %sgrid_start[%d] = {
 static const u16 %sgrid_polys[%d] = {
 %s
 };
-// Static props' collision cylinders: x, y, z, radius, height.
+""" % (len(polys), poly_total, pre, len(vtx), "\n".join("    {%d, %d, %d}," % v for v in vtx),
+           pre, len(polys), "\n".join(pp), pre, len(starts), rows(starts), pre, max(1, len(flat)), rows(flat or [0]))
+    trans = sc.get("transitions", [])
+    acts = sc.get("actors", [])
+    text += """// Static props' collision cylinders: x, y, z, radius, height.
 static const s16 %scylinders[%d][5] = {
 %s
 };
 static const SceneSpawn %sspawns[%d] = {
-    // x, y, z, yaw, start mode (13 idle, 14/15 walk in)
+    // x, y, z, yaw, start mode (13 idle, 14/15 walk in), room
+%s
+};
+static const SceneActor %sactors[%d] = {
+    // room, kind (0 torch, 1 web, 2 Deku Tree mouth, 3 chest, 4 switch, 5 falling platform,
+    // 6 BgYdanHasi, 7 BgYdanMaruta, 8 push block, 9 push block spawner), x, y, z, rot x, y, z, params
+%s
+};
+static const SceneTransition %stransitions[%d] = {
+    // front room, back room, kind (0 sliding door, 1 room boundary, 2 door), x, y, z, yaw, params
 %s
 };
 static const SceneExit %sexits[%d] = {
@@ -692,10 +1042,12 @@ static const SceneWaterBox %swater[%d] = {
     // x min, surface y, z min, x length, z length
 %s
 };
-""" % (k, sc["name"], len(polys), poly_total, pre, len(vtx), "\n".join("    {%d, %d, %d}," % v for v in vtx),
-       pre, len(polys), "\n".join(pp), pre, len(starts), rows(starts), pre, max(1, len(flat)), rows(flat or [0]),
-       pre, max(1, len(cyl)), "\n".join("    {%d, %d, %d, %d, %d}," % c for c in cyl) or "    {0, 0, 0, 0, 0},",
-       pre, len(sc["spawns"]), "\n".join("    {%d, %d, %d, %d, %d}," % sp for sp in sc["spawns"]),
+""" % (pre, max(1, len(cyl)), "\n".join("    {%d, %d, %d, %d, %d}," % c for c in cyl) or "    {0, 0, 0, 0, 0},",
+       pre, len(sc["spawns"]), "\n".join("    {%d, %d, %d, %d, %d, %d}," % sp for sp in sc["spawns"]),
+       pre, max(1, len(acts)), "\n".join("    {%d, %d, %d, %d, %d, %d, %d, %d, 0x%04X}," % a for a in acts)
+       or "    {0, 0, 0, 0, 0, 0, 0, 0, 0},",
+       pre, max(1, len(trans)), "\n".join("    {{%d, %d}, %d, %d, %d, %d, %d, 0x%04X}," % t for t in trans)
+       or "    {{0, 0}, 0, 0, 0, 0, 0, 0},",
        pre, max(1, len(sc["exits"])),
        "\n".join("    {%d, %d}, // %s" % e for e in sc["exits"]) or "    {-1, 0},",
        pre, max(1, len(sc["water"])),
@@ -722,20 +1074,29 @@ static const u32 %sbg_depth[%d] = {
         cam = (", .bg_color = %sbg_color, .bg_depth = %sbg_depth,\n      .cam_eye = {%.2ff, %.2ff, %.2ff}, "
                ".cam_at = {%.2ff, %.2ff, %.2ff}, .cam_fovy = %.2ff") % ((pre, pre) + tuple(bg["eye"]) + tuple(bg["at"]) +
                                                                        (bg["fovy"],))
-    init = """    { .name = "%s", .prerendered = %d,
-      .col = { %scol_vtx, %scol_polys, %sgrid_start, %sgrid_polys, %d, %d, %d, %d, %d, %scylinders, %d },
+    if in_file:
+        col = "{ 0, 0, 0, 0, 0, 0, 0, 0, 0, %scylinders, %d }" % (pre, len(cyl))
+    else:
+        col = "{ %scol_vtx, %scol_polys, %sgrid_start, %sgrid_polys, %d, %d, %d, %d, %d, %scylinders, %d }" % (
+            pre, pre, pre, pre, minx, minz, GRID_SHIFT, gw, gh, pre, len(cyl))
+    init = """    { .name = "%s", .prerendered = %d, .file = %s,
+      .transitions = %stransitions, .transition_count = %d, .room_culling = %d,
+      .actors = %sactors, .actor_count = %d,
+      .col = %s,
       .spawns = %sspawns, .spawn_count = %d, .exits = %sexits, .exit_count = %d,
       .water = %swater, .water_count = %d,
       .ambient = {%d, %d, %d}, .light1_dir = {%d, %d, %d}, .light1_color = {%d, %d, %d},
       .light2_dir = {%d, %d, %d}, .light2_color = {%d, %d, %d}, .fog = {%d, %d, %d}%s },""" % (
-        sc["name"], 1 if bg else 0, pre, pre, pre, pre, minx, minz, GRID_SHIFT, gw, gh, pre, len(cyl),
+        sc["name"], 1 if bg else 0, '"scenes/%s.bin"' % sc["name"] if in_file else "NULL",
+        pre, len(trans), 1 if sc.get("room_culling") else 0, pre, len(acts), col,
         pre, len(sc["spawns"]), pre, len(sc["exits"]), pre, len(sc["water"]),
         *light["ambient"], *light["l1dir"], *light["l1col"], *light["l2dir"], *light["l2col"], *light["fog"], cam)
     return text, init, stats
 
 
-def write_header(path, render_conv, render_index, scenes):
+def write_header(path, scenes, root):
     sections, inits, stats = [], [], []
+    hinge, lid_yaw, lid_roll = chest_lid(root)
     for k, sc in enumerate(scenes):
         text, init, st = scene_section(k, sc)
         sections.append(text)
@@ -747,21 +1108,29 @@ def write_header(path, render_conv, render_index, scenes):
 #define SCENE_MODEL_H
 
 #define SCENE_COUNT %d
-#define SCENE_RENDER_INDEX %d       // the 3D scene (the others are pre-rendered)
 // Pre-rendered scenes' projection (DS units); the rear-plane depth was
 // computed with exactly these values.
 #define SCENE_PRERENDER_NEAR %.4ff
 #define SCENE_PRERENDER_FAR %.4ff
 
+// EnBox's lid (child Link's opening, gTreasureChestAnim_000128): the hinge in
+// model units, the hinge limb's yaw, and its roll on each frame.
+static const s16 scene_chest_hinge_[3] = { %d, %d, %d };
+#define SCENE_CHEST_LID_YAW %d
+#define SCENE_CHEST_LID_FRAMES %d
+static const s16 scene_chest_lid[SCENE_CHEST_LID_FRAMES] = {
 %s
+};
+
 %s
 static const SceneDef scene_defs[SCENE_COUNT] = {
 %s
 };
 
 #endif
-""" % (", ".join(sc["name"] for sc in scenes), len(scenes), render_index, PRERENDER_NEAR, PRERENDER_FAR,
-       render_section(render_conv), "\n".join(sections), "\n".join(inits))
+""" % (", ".join(sc["name"] for sc in scenes), len(scenes), PRERENDER_NEAR, PRERENDER_FAR,
+       hinge[0], hinge[1], hinge[2], lid_yaw, len(lid_roll), rows([(r + 32768) % 65536 - 32768 for r in lid_roll]),
+       "\n".join(sections), "\n".join(inits))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return stats
@@ -784,11 +1153,31 @@ def parse_spawns(scene_dir):
         # Player params: start mode in bits 8-11 (PLAYER_START_MODE_*).
         entries.append((g[0], g[1], g[2], g[4], (g[6] >> 8) & 0xF))
     spawns = []
-    for m in re.finditer(r"(\d+),\s*//\s*playerEntryIndex", read_inc(scene_file(scene_dir, "SpawnList"))):
-        spawns.append(entries[int(m.group(1))])
+    for m in re.finditer(r"(\d+),\s*//\s*playerEntryIndex\s*(\d+),\s*//\s*room",
+                         read_inc(scene_file(scene_dir, "SpawnList"))):
+        spawns.append(entries[int(m.group(1))] + (int(m.group(2)),))
     if not spawns:
-        spawns = entries[:1]
+        spawns = [entries[0] + (0,)]
     return spawns
+
+
+def parse_transitions(scene_dir):
+    """Transition actors (doors and room boundaries between two rooms):
+    (front room, back room, kind, x, y, z, yaw, params)."""
+    files = [f for f in sorted(scene_dir.glob("*_scene_*_TransitionActorEntryList.inc.c")) if "AltHeaders" not in f.name]
+    if not files:
+        return []
+    out = []
+    for m in re.finditer(r"\{\s*" + NUM + r",\s*" + NUM + r"\s*\},\s*\{\s*" + NUM + r",\s*" + NUM +
+                         r"\s*\},\s*\},\s*//\s*sides\s*(ACTOR_\w+),\s*\{\s*" + NUM + r",\s*" + NUM + r",\s*" + NUM +
+                         r"\s*\},\s*//\s*pos\s*" + NUM + r",\s*//\s*rotY\s*" + NUM + r",\s*//\s*params",
+                         read_inc(files[0])):
+        g = m.groups()
+        kind = TRANSITION_KINDS.get(g[4])
+        if kind is None:
+            continue
+        out.append((num(g[0]), num(g[2]), kind, num(g[5]), num(g[6]), num(g[7]), num(g[8]), num(g[9]) & 0xFFFF))
+    return out
 
 
 def parse_light(scene_dir):
@@ -962,12 +1351,14 @@ def main():
     ap.add_argument("--scenes", default=",".join(DEFAULT_SCENES),
                     help="comma-separated scene folders; the first is where Link starts")
     ap.add_argument("--out", default="dsi-player-movement/source/scene_model.h")
+    ap.add_argument("--nitrofs", default="dsi-player-movement/nitrofs",
+                    help="the ROM's file system directory; 3D scenes go in its scenes/ folder")
     ap.add_argument("--preview", help="also write a top-down PNG of the 3D scene's meshes")
     args = ap.parse_args()
 
     root = Path(args.extracted)
     folders = args.scenes.split(",")
-    scenes, render_conv, render_index = [], None, -1
+    scenes, first_3d = [], None
     for k, folder in enumerate(folders):
         scene_dir = root / "assets" / "scenes" / folder
         name = scene_dir.name
@@ -976,7 +1367,8 @@ def main():
         conv = SceneConverter(root, scene_dir)
         sc = {"name": name, "col": parse_collision(scene_dir), "spawns": parse_spawns(scene_dir),
               "light": parse_light(scene_dir), "exits": parse_exits(scene_dir, folders), "cylinders": [],
-              "water": parse_waterboxes(scene_dir)}
+              "water": parse_waterboxes(scene_dir), "transitions": parse_transitions(scene_dir),
+              "room_culling": folder.startswith("dungeons/")}
         if is_prerendered(scene_dir):
             sc["bg"] = convert_prerendered(root, scene_dir, rooms)
             print("%s: pre-rendered, fixed camera fov %.2f, %d depth triangles cover %d%% of the screen, "
@@ -985,11 +1377,15 @@ def main():
                       alignment_score(sc["bg"]["color"], sc["bg"]["depth"]),
                       alignment_score(sc["bg"]["color"], sc["bg"]["depth"], 3)))
         else:
-            if render_conv is not None:
-                raise SystemExit("only one 3D (cullable-mesh) scene per header is supported")
             for i, room in enumerate(rooms):
                 conv.convert_room(room, i)
-            render_conv, render_index = conv, k
+            present = scene_actor_names(scene_dir)
+            sc["model_first"] = add_dungeon_models(conv, root, present)
+            sc["meshes"] = [parse_object_collision(root, o, b, k) if needed(need, present) else ([], [])
+                            for o, b, k, need in DUNGEON_COLLISION]
+            sc["actors"] = parse_dungeon_actors(scene_dir)
+            sc["render"] = conv
+            first_3d = first_3d or sc
             sc["cylinders"] = conv.cylinders
             for w in sorted(conv.warnings):
                 print("warning:", w, file=sys.stderr)
@@ -1001,11 +1397,14 @@ def main():
                       name, len(rooms), conv.source_chunks, len(conv.chunks), len(conv.batches),
                       sum(kinds.values()), kinds.get(0, 0), kinds.get(1, 0), kinds.get(2, 0), kinds.get(3, 0)))
             print("  path triangles lifted off the ground: %d" % getattr(conv, "decals_lifted", 0))
-            print("  textures: %d (%d bytes of VRAM); props: %d baked in, %d collision cylinders; "
-                  "scrolling batches: %d" % (
-                      len(conv.texture_data), sum(t["w"] * t["h"] * (1 if t["fmt"] == 1 else 2)
-                                                  for t in conv.texture_data),
-                      conv.prop_count, len(conv.cylinders), sum(1 for b in conv.batches if b["scroll"])))
+            size, vram, pal = write_scene_file(Path(args.nitrofs) / "scenes" / (name + ".bin"), conv, sc)
+            fmts = [t["fmt"] for t in conv.texture_data]
+            print("  textures: %d (%d paletted, %d direct), %d bytes of VRAM + %d of palettes; "
+                  "props: %d baked in, %d collision cylinders; scrolling batches: %d; transitions: %d" % (
+                      len(fmts), fmts.count(FMT_PAL16) + fmts.count(FMT_PAL256), fmts.count(FMT_DIRECT), vram, pal,
+                      conv.prop_count, len(conv.cylinders), sum(1 for b in conv.batches if b["scroll"]),
+                      len(sc["transitions"])))
+            print("  wrote %s (%d KiB)" % (Path(args.nitrofs) / "scenes" / (name + ".bin"), size // 1024))
         exits = sc["exits"]
         used = sorted({poly["exit"] for poly in sc["col"][1] if poly["exit"]})
         print("  collision: %d polygons of %d; spawns: %d; exits used: %s" % (
@@ -1014,14 +1413,13 @@ def main():
                                     if e <= len(exits) and exits[e - 1][0] >= 0 else "(not converted)")
                       for e in used) or "none"))
         scenes.append(sc)
-    if render_conv is None:
+    if first_3d is None:
         raise SystemExit("no 3D scene in the set")
-    stats = write_header(Path(args.out), render_conv, render_index, scenes)
+    stats = write_header(Path(args.out), scenes, root)
     print("backgrounds: %d KiB compressed" % (sum(st.get("bg_bytes", 0) for st in stats) // 1024))
     print("wrote", args.out)
     if args.preview:
-        sp = scenes[render_index]["spawns"][0]
-        write_preview(args.preview, render_conv, sp)
+        write_preview(args.preview, first_3d["render"], first_3d["spawns"][0])
         print("wrote", args.preview)
 
 

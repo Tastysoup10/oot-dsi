@@ -10,6 +10,7 @@
 #include "player.h"
 
 void projectiles_init(void);       // upload the Deku Nut texture
+void projectiles_textures_unload(void);   // free it (projectiles_init uploads it again)
 void projectiles_reset(void);      // remove everything (changing scenes)
 
 // A test rock aimed at Link from `dir` relative to the camera's view

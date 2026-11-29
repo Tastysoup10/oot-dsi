@@ -113,6 +113,9 @@ DEFAULT_ANIMS = (
     "link_fighter_side_walk_long", "link_fighter_side_walkL_long", "link_fighter_side_walkR_long",
     # throwing a Deku Nut (func_8083C61C)
     "link_normal_light_bom", "link_normal_light_bom_end",
+    # playing the ocarina (Player_Action_8084E3C4)
+    "link_normal_okarina_start", "link_normal_okarina_swing", "link_normal_okarina_end",
+    "clink_demo_Tbox_open", "link_demo_get_itemA",
 )
 
 # Display groups (LinkBatch.group): the DS draws group 0 always and chooses
@@ -120,7 +123,7 @@ DEFAULT_ANIMS = (
 # display lists (sPlayerDListGroups).
 (GROUP_ALWAYS, GROUP_LEFT_HAND, GROUP_LEFT_FIST_SWORD, GROUP_BACK_SWORD, GROUP_BACK_EMPTY,
  GROUP_RIGHT_HAND, GROUP_RIGHT_FIST_SHIELD, GROUP_BACK_SHIELD_SWORD,
- GROUP_LEFT_FIST_STICK, GROUP_RIGHT_FIST) = range(10)
+ GROUP_LEFT_FIST_STICK, GROUP_RIGHT_FIST, GROUP_RIGHT_HAND_OCARINA) = range(11)
 LIMB_GROUPS = {"gLinkChildLeftHandLimb": GROUP_LEFT_HAND, "gLinkChildBackLimb": GROUP_BACK_SWORD,
                "gLinkChildRightHandLimb": GROUP_RIGHT_HAND}
 EXTRA_DLS = [  # (limb, display list, group)
@@ -135,6 +138,8 @@ EXTRA_DLS = [  # (limb, display list, group)
     # stick in the left one
     ("gLinkChildLeftHandLimb", "gLinkChildLeftFist%sDL", GROUP_LEFT_FIST_STICK),
     ("gLinkChildRightHandLimb", "gLinkChildRightHandClosed%sDL", GROUP_RIGHT_FIST),
+    # the Fairy Ocarina in the right hand (PLAYER_MODELTYPE_RH_OCARINA)
+    ("gLinkChildRightHandLimb", "gLinkChildRightHandHoldingFairyOcarina%sDL", GROUP_RIGHT_HAND_OCARINA),
 ]
 # Display lists Player_PostLimbDrawGameplay draws on a limb with an extra
 # transform: (limb, display list, group, translation, rotation x/y/z).

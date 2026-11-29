@@ -59,7 +59,7 @@ void npc_set_ambient(u8 r, u8 g, u8 b)
     ambient_b = b;
 }
 
-int npc_init(void)
+int npc_textures_load(void)
 {
     glGenTextures(NPC_TEXTURE_COUNT, texture_names);
     for (int i = 0; i < NPC_TEXTURE_COUNT; i++) {
@@ -69,6 +69,17 @@ int npc_init(void)
             return 0;
     }
     glBindTexture(0, 0);
+    return 1;
+}
+
+void npc_textures_unload(void)
+{
+    glDeleteTextures(NPC_TEXTURE_COUNT, texture_names);
+}
+
+int npc_init(void)
+{
+    if (!npc_textures_load()) return 0;
     // Pre-built command lists, with the per-vertex matrix restores that skin
     // each mesh across its limbs (as for Link).
     for (int m = 0; m < NPC_MODEL_COUNT; m++) {
@@ -315,6 +326,8 @@ int npc_draw(float ex, float ey, float ez, float fx, float fy, float fz)
 
 int npc_available(void) { return 0; }
 int npc_init(void) { return 1; }
+int npc_textures_load(void) { return 1; }
+void npc_textures_unload(void) {}
 void npc_set_scene(int scene) { (void)scene; }
 void npc_set_ambient(u8 r, u8 g, u8 b) { (void)r; (void)g; (void)b; }
 void npc_update(int steps) { (void)steps; }

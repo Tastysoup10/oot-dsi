@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: CC0-1.0
 // Skinned, animated child Link renderer. See link_model.h.
+#include <math.h>
 #include <stdlib.h>
 #include "link_model.h"
 #include "gxlist.h"
@@ -201,6 +202,84 @@ static void build_limb_matrices(int limb, const s16 *pose)
     }
 }
 
+// ---- Limb positions on the CPU ------------------------------------------------
+// The renderer builds the limb matrices on the geometry engine; collision
+// needs a few of them (the sword hand, the head) on the CPU, built the same
+// way: M = parent * T * Rz * Ry * Rx, the upper body turned by upper_rot
+// first. The ARM9 has no FPU, so this is fixed point: rotations in 4.12
+// from the libnds sine table, translations in model units.
+
+typedef struct { s32 m[3][4]; } Mtx34;
+
+// M = M * R about one axis: only two columns change.
+static void mtx_rotate(Mtx34 *a, int axis, s16 angle)
+{
+    const s32 c = cosLerp(angle >> 1), s = sinLerp(angle >> 1);
+    int i0, i1;                         // the columns mixed, and the sign
+    s32 sa, sb;
+    if (axis == 0) { i0 = 1; i1 = 2; sa = s; sb = -s; }        // Rx
+    else if (axis == 1) { i0 = 0; i1 = 2; sa = -s; sb = s; }   // Ry
+    else { i0 = 0; i1 = 1; sa = s; sb = -s; }                  // Rz
+    for (int r = 0; r < 3; r++) {
+        const s32 x = a->m[r][i0], y = a->m[r][i1];
+        a->m[r][i0] = (x * c + y * sa) >> 12;
+        a->m[r][i1] = (x * sb + y * c) >> 12;
+    }
+}
+
+static void mtx_translate(Mtx34 *a, s32 x, s32 y, s32 z)
+{
+    for (int r = 0; r < 3; r++)
+        a->m[r][3] += (a->m[r][0] * x + a->m[r][1] * y + a->m[r][2] * z) >> 12;
+}
+
+static u8 limb_parent[LINK_CHILD_LIMB_COUNT];
+static int parents_ready;
+
+static void find_parents(int limb, int parent)
+{
+    while (limb != LIMB_DONE) {
+        limb_parent[limb] = (u8)parent;
+        const LinkLimb *l = &link_child_limbs[limb];
+        if (l->child != LIMB_DONE) find_parents(l->child, limb);
+        limb = l->sibling;
+    }
+}
+
+void link_model_limb_point(const s16 pose[LINK_ANIM_STRIDE], int child_root_adjust, const s16 *upper,
+                           int limb, const float local[3], float out[3])
+{
+    if (!parents_ready) {
+        find_parents(0, LIMB_DONE);
+        parents_ready = 1;
+    }
+    int chain[LINK_CHILD_LIMB_COUNT], n = 0;
+    for (int l = limb; l != LIMB_DONE && n < LINK_CHILD_LIMB_COUNT; l = limb_parent[l]) chain[n++] = l;
+    Mtx34 m = { { { 4096, 0, 0, 0 }, { 0, 4096, 0, 0 }, { 0, 0, 4096, 0 } } };
+    while (n-- > 0) {
+        const int l = chain[n];
+        const LinkLimb *lb = &link_child_limbs[l];
+        if (l == LINK_LIMB_UPPER && upper) {
+            mtx_rotate(&m, 1, upper[1]);
+            mtx_rotate(&m, 0, upper[0]);
+            mtx_rotate(&m, 2, upper[2]);
+        }
+        if (l == 0 && child_root_adjust)
+            mtx_translate(&m, (pose[0] * 41) >> 6, (pose[1] * 41) >> 6, (pose[2] * 41) >> 6);
+        else if (l == 0)
+            mtx_translate(&m, pose[0], pose[1], pose[2]);
+        else
+            mtx_translate(&m, lb->x, lb->y, lb->z);
+        const s16 *rot = &pose[3 + l * 3];
+        mtx_rotate(&m, 2, rot[2]);
+        mtx_rotate(&m, 1, rot[1]);
+        mtx_rotate(&m, 0, rot[0]);
+    }
+    const s32 lx = (s32)local[0], ly = (s32)local[1], lz = (s32)local[2];
+    for (int i = 0; i < 3; i++)
+        out[i] = (float)(((m.m[i][0] * lx + m.m[i][1] * ly + m.m[i][2] * lz) >> 12) + m.m[i][3]);
+}
+
 static inline u32 pack_normal(int x, int y, int z)
 {
     // N64 normals are s8 (127 = 1.0); v10 uses 512 = 1.0.
@@ -281,6 +360,15 @@ void link_model_anim_root(int anim, int frame, s16 root[3])
 {
     (void)anim; (void)frame;
     root[0] = root[1] = root[2] = 0;
+}
+void link_model_limb_point(const s16 pose[LINK_ANIM_STRIDE], int child_root_adjust, const s16 *upper,
+                           int limb, const float local[3], float out[3])
+{
+    (void)pose; (void)child_root_adjust; (void)upper;
+    // Placeholder rig: the hand about chest high, the head on top.
+    out[0] = local[0];
+    out[1] = (limb == LINK_LIMB_HEAD ? 3800.0f : 2500.0f) + local[1];
+    out[2] = local[2] + (limb == LINK_LIMB_L_HAND ? 1000.0f : 0.0f);
 }
 
 #endif

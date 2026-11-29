@@ -50,6 +50,8 @@ enum {
     LINK_ANIM_WAIT_LONG, LINK_ANIM_WALK_LONG, LINK_ANIM_RUN_LONG,
     LINK_ANIM_SIDE_WALK_LONG, LINK_ANIM_SIDE_RUN_L_LONG, LINK_ANIM_SIDE_RUN_R_LONG,
     LINK_ANIM_THROW_NUT, LINK_ANIM_THROW_NUT_END,
+    LINK_ANIM_OCARINA_START, LINK_ANIM_OCARINA_PLAY, LINK_ANIM_OCARINA_END,
+    LINK_ANIM_CHEST_OPEN, LINK_ANIM_GET_ITEM,
     LINK_ANIM_COUNT
 };
 
@@ -65,11 +67,15 @@ enum {
     LINK_GROUP_BACK_SHIELD_SWORD,   // Deku Shield on the back over the sheathed sword
     LINK_GROUP_LEFT_FIST_STICK,     // left fist holding a Deku Stick
     LINK_GROUP_RIGHT_FIST,          // closed right hand
+    LINK_GROUP_RIGHT_HAND_OCARINA,  // right hand holding the Fairy Ocarina
 };
 #define LINK_GROUP_BIT(g) (1u << LINK_GROUP_##g)
 
 // Limb indices (PLAYER_LIMB_* - 1).
 #define LINK_LIMB_UPPER 9           // first of the upper-body limbs (sUpperBodyLimbCopyMap)
+#define LINK_LIMB_HEAD 10
+#define LINK_LIMB_L_HAND 15
+#define LINK_LIMB_R_HAND 18
 
 typedef struct {
     s16 x, y, z;        // joint position, model units (raw N64 values)
@@ -148,6 +154,12 @@ void link_model_blend(const s16 *a, const s16 *b, int weight, s16 out[LINK_ANIM_
 // applied as Ry * Rx * Rz before the limb's own transform), or NULL.
 void link_model_draw(const s16 pose[LINK_ANIM_STRIDE], int eyes, int mouth, u32 groups,
                      int child_root_adjust, const s16 *upper_rot);
+
+// A point given in limb `limb`'s space (model units), in the model's space
+// (model units, Link at the origin facing +z), for a pose drawn with these
+// settings. For collision: the sword hand, the head.
+void link_model_limb_point(const s16 pose[LINK_ANIM_STRIDE], int child_root_adjust, const s16 *upper,
+                           int limb, const float local[3], float out[3]);
 
 // Face blinking as in Player_UpdateCommon / FaceChange_UpdateBlinking(20, 80, 6).
 typedef struct {

@@ -92,6 +92,7 @@ void hud_update(const Player *p, int visible)
     const int ammo = p->ammo[p->item];
     // Interface_DrawItemButtons: an item with none left is drawn dimmed.
     sprite(OAM_ICON, BUTTON_X, BUTTON_Y, SpriteSize_32x32, icon_gfx[p->item], AFFINE_ICON, ammo ? 15 : 6);
+    if (p->item == ITEM_OCARINA) return;    // no count
     const int tens = ammo / 10, ones = ammo % 10;
     int x = BUTTON_X + 6;
     if (tens) {

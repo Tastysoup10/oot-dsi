@@ -11,6 +11,9 @@
 //   * a release rate r fades the level by 1 / (3 * scaleInv(r)) per tick,
 //     i.e. 1 / scaleInv(r) per frame.
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "music.h"
 
 #if __has_include("music_model.h")
@@ -47,6 +50,8 @@ typedef struct {
     u32 started;            // for voice stealing
     int volume;             // last hardware volume set (0-127)
     int env_done;           // envelope points exhausted
+    int solo;               // outside the sequence (music_voice_start)
+    u8 generation;          // tells apart the uses of this slot (handles)
 } Voice;
 
 static Voice voices[MAX_VOICES];
@@ -58,6 +63,70 @@ static int seq_volume = 127;
 static int ch_volume[CHANNELS], ch_pan[CHANNELS];
 static u32 voice_counter;
 static int started;
+static float duck = 1.0f;
+
+// Song files (convert_music.py song_file): this header, then the tables at
+// the given byte offsets, little-endian.
+typedef struct {
+    char magic[4];          // "OSQ1"
+    u32 event_count;
+    s32 loop_start_tick, loop_end_tick, loop_first_event;
+    u32 sample_count, instrument_count, envelope_count;
+    u32 events, samples, instruments, envelopes;    // offsets
+} SongFileHeader;
+_Static_assert(sizeof(SongFileHeader) == 48, "SongFileHeader layout");
+_Static_assert(sizeof(MusicEvent) == 16, "MusicEvent layout");
+_Static_assert(sizeof(MusicInstrument) == 10, "MusicInstrument layout");
+_Static_assert(sizeof(MusicEnvelope) == 34, "MusicEnvelope layout");
+_Static_assert(sizeof(MusicSample) == 20, "MusicSample layout");
+
+static u8 *song_data;       // the loaded file
+static MusicSong loaded;
+static const MusicSong *song = &loaded;
+static int song_index = -1;
+
+static void stop_sequence_voices(void);
+
+// Read song `index` from NitroFS into song_data. The samples' PCM offsets
+// become pointers.
+static int load_song(int index)
+{
+    free(song_data);
+    song_data = NULL;
+    memset(&loaded, 0, sizeof(loaded));
+    char path[40];
+    snprintf(path, sizeof(path), "nitro:/music/song%d.bin", index);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    song_data = malloc((size_t)size);
+    const int ok = song_data && fread(song_data, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    if (!ok || memcmp(song_data, "OSQ1", 4) != 0) {
+        free(song_data);
+        song_data = NULL;
+        return 0;
+    }
+    const SongFileHeader *h = (const SongFileHeader *)song_data;
+    MusicSample *samples = (MusicSample *)(song_data + h->samples);
+    for (u32 i = 0; i < h->sample_count; i++)
+        samples[i].pcm = (const s16 *)(song_data + (u32)(uintptr_t)samples[i].pcm);
+    loaded.events = (const MusicEvent *)(song_data + h->events);
+    loaded.event_count = (int)h->event_count;
+    loaded.loop_start_tick = h->loop_start_tick;
+    loaded.loop_end_tick = h->loop_end_tick;
+    loaded.loop_first_event = h->loop_first_event;
+    loaded.samples = samples;
+    loaded.instruments = (const MusicInstrument *)(song_data + h->instruments);
+    loaded.envelopes = (const MusicEnvelope *)(song_data + h->envelopes);
+    // The ARM7 plays the samples straight from main RAM.
+    DC_FlushRange(song_data, (u32)size);
+    return 1;
+}
+// Ocarina notes are mixed louder than the sequence's (one voice).
+#define SOLO_GAIN 0.7f
 
 int music_available(void) { return 1; }
 
@@ -121,11 +190,11 @@ static Voice *steal_voice(void)
 
 static void start_note(const MusicEvent *e)
 {
-    const MusicInstrument *ins = &music_instruments[e->instrument];
+    const MusicInstrument *ins = &song->instruments[e->instrument];
     const int semi = e->value;
     const int si = semi <= ins->range_lo ? ins->sample_low
                  : semi >= ins->range_hi ? ins->sample_high : ins->sample_normal;
-    const MusicSample *s = &music_samples[si];
+    const MusicSample *s = &song->samples[si];
     float freq = s->rate * powf(2.0f, (semi + 21 - s->base) / 12.0f);
     if (freq > 65535.0f) freq = 65535.0f;
     if (freq < 1.0f) return;
@@ -166,7 +235,7 @@ static void start_note(const MusicEvent *e)
     v->sound_id = id;
     v->channel = e->channel;
     v->gain = e->vel_sq / 255.0f;
-    v->envelope = &music_envelopes[ins->envelope];
+    v->envelope = &song->envelopes[ins->envelope];
     v->env = 0.0f;
     v->env_point = 0;
     env_next_point(v);
@@ -177,6 +246,8 @@ static void start_note(const MusicEvent *e)
     v->env_done = 0;
     v->volume = 0;
     v->started = voice_counter++;
+    v->solo = 0;
+    v->generation++;
 }
 
 static void run_event(const MusicEvent *e)
@@ -190,10 +261,26 @@ static void run_event(const MusicEvent *e)
     }
 }
 
+static void stop_sequence_voices(void)
+{
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (voices[i].active && !voices[i].solo) voice_stop(&voices[i]);
+}
+
 void music_start(void)
 {
+    song_index = -1;
+    music_play(0);
+}
+
+void music_play(int index)
+{
+    if (index < 0 || index >= MUSIC_SONG_COUNT || index == song_index) return;
     soundEnable();
-    for (int i = 0; i < MAX_VOICES; i++) voice_stop(&voices[i]);
+    stop_sequence_voices();
+    started = 0;
+    song_index = index;
+    if (!load_song(index)) return;      // silent without the song file
     for (int c = 0; c < CHANNELS; c++) { ch_volume[c] = 127; ch_pan[c] = 64; }
     tick_fx = 0;
     loops_done_ticks = 0;
@@ -219,7 +306,9 @@ static void update_voices(void)
             if (v->env < 0.0f) v->env = 0.0f;
             if (v->env_frames <= 0.0f) env_next_point(v);
         }
-        int vol = (int)(127.0f * MIX_GAIN * v->gain * v->env * (seq_volume / 127.0f) * (ch_volume[v->channel] / 127.0f));
+        int vol = v->solo ? (int)(127.0f * SOLO_GAIN * v->gain * v->env)
+                          : (int)(127.0f * MIX_GAIN * duck * v->gain * v->env * (seq_volume / 127.0f) *
+                                  (ch_volume[v->channel] / 127.0f));
         if (vol > 127) vol = 127;
         if (vol < 0) vol = 0;
         // A voice that has faded to silence for good gives its channel back
@@ -243,20 +332,64 @@ void music_update(int frames)
         tick_fx += (u32)tempo * 48u * 65536u / 3600u;
         while (1) {
             const u32 song_tick = tick_fx >> 16;
-            if (MUSIC_LOOP_START_TICK >= 0 && song_tick >= (u32)MUSIC_LOOP_END_TICK) {
+            if (song->loop_start_tick >= 0 && song_tick >= (u32)song->loop_end_tick) {
                 // Loop: jump back to the loop start (the sequence's own jump).
-                const u32 len = MUSIC_LOOP_END_TICK - MUSIC_LOOP_START_TICK;
+                const u32 len = song->loop_end_tick - song->loop_start_tick;
                 tick_fx -= len << 16;
                 loops_done_ticks += len;
-                next_event = MUSIC_LOOP_FIRST_EVENT;
+                next_event = song->loop_first_event;
                 continue;
             }
-            if (next_event >= MUSIC_EVENT_COUNT || music_events[next_event].tick > song_tick)
+            if (next_event >= song->event_count || song->events[next_event].tick > song_tick)
                 break;
-            run_event(&music_events[next_event++]);
+            run_event(&song->events[next_event++]);
         }
         update_voices();
     }
+}
+
+void music_set_duck(float level) { duck = level; }
+
+int music_voice_start(const MusicSample *s, const MusicEnvelope *envelope, int release, int semitone, float gain)
+{
+    float freq = s->rate * powf(2.0f, (semitone + 21 - s->base) / 12.0f);
+    if (freq > 65535.0f) freq = 65535.0f;
+    Voice *v = NULL;
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (!voices[i].active) { v = &voices[i]; break; }
+    if (!v && !(v = steal_voice())) return -1;
+    int id;
+    if (s->loop >= 0)
+        id = soundPlaySample(s->pcm, SoundFormat_16Bit, (s->length - s->loop) * 2, (u16)freq, 0, 64, true,
+                             (u16)(s->loop / 2));
+    else
+        id = soundPlaySample(s->pcm, SoundFormat_16Bit, s->length * 2, (u16)freq, 0, 64, false, 0);
+    if (id < 0) return -1;
+    v->active = 1;
+    v->sound_id = id;
+    v->channel = 0;
+    v->gain = gain;
+    v->envelope = envelope;
+    v->env = 0.0f;
+    v->env_point = 0;
+    env_next_point(v);
+    const float inv = release_scale_inv(release);
+    v->release_step = inv > 0.0f ? 1.0f / inv : 1.0f;
+    v->off_tick = 0xFFFFFFFFu;
+    v->released = 0;
+    v->env_done = 0;
+    v->volume = 0;
+    v->started = voice_counter++;
+    v->solo = 1;
+    v->generation++;
+    return (int)(v - voices) | (v->generation << 8);
+}
+
+void music_voice_release(int handle)
+{
+    if (handle < 0) return;
+    Voice *v = &voices[handle & 0xFF];
+    if (v->active && v->solo && v->generation == (u8)(handle >> 8)) v->released = 1;
 }
 
 int music_voices_active(void)
@@ -270,7 +403,16 @@ int music_voices_active(void)
 
 int music_available(void) { return 0; }
 void music_start(void) {}
+void music_play(int song) { (void)song; }
 void music_update(int frames) { (void)frames; }
 int music_voices_active(void) { return 0; }
+int music_voice_start(const MusicSample *sample, const MusicEnvelope *envelope, int release, int semitone,
+                      float gain)
+{
+    (void)sample; (void)envelope; (void)release; (void)semitone; (void)gain;
+    return -1;
+}
+void music_voice_release(int handle) { (void)handle; }
+void music_set_duck(float level) { (void)level; }
 
 #endif
