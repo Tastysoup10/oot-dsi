@@ -193,7 +193,10 @@ typedef struct {
     int stick_fire;     // unk_860: game frames the Deku Stick has left to burn, 0 = not lit
     float jump_x, jump_z, jump_y, jump_vel, jump_speed;  // the last jump's take-off (for measuring it)
     int against_push;   // set by the caller: walking into a push block (it pushes; only A climbs it)
-    int camera_behind;  // set when the camera should start again behind Link (consumed by the caller)
+    int camera_behind;
+    int have_emerald;
+    float step_dist;    // distance walked since the last footstep sound
+    int swing_count;    // slashes, for Link's voice on every other one   // the Kokiri's Emerald (Gohma beaten)  // set when the camera should start again behind Link (consumed by the caller)
     int landed;         // set on landing (consumed by the caller), with the height fallen
     float landed_fall;
     int door_phase;     // 0 waiting for the door to open, 1 walking through

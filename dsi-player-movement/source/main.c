@@ -23,9 +23,13 @@
 #include "hud.h"
 #include "projectile.h"
 #include "enemy.h"
+#include "foe.h"
 #include "pause.h"
 #include "ocarina.h"
 #include "dungeon.h"
+#include "boss.h"
+#include "sfx.h"
+#include "fx.h"
 
 #define TERRAIN_CELLS 16
 #define TERRAIN_SIZE 16.0f
@@ -162,6 +166,8 @@ static int arrival_walk;    // 60 Hz steps of walking in left
 // dungeon, Kokiri Forest's theme everywhere else converted.
 static int scene_song_of(int index)
 {
+    // Gohma's chamber is silent until she drops (her theme starts then).
+    if (strcmp(scene_name_of(index), "ydan_boss") == 0) return MUSIC_SONG_NONE;
     return strcmp(scene_name_of(index), "ydan") == 0 ? MUSIC_SONG_DEKU_TREE : MUSIC_SONG_KOKIRI_FOREST;
 }
 static int scene_song(void) { return scene_song_of(scene_current()); }
@@ -198,6 +204,9 @@ static void place_player(Player *player, OotCamera *cam, int spawn, int revive)
         npc_set_scene(scene_current());
         enemy_set_ambient(ar, ag, ab);
         enemy_set_scene(scene_current());
+        boss_set_ambient(ar, ag, ab);
+        boss_set_scene(scene_current());
+        fx_clear();
         dungeon_set_scene(scene_current());
         if (music_available()) music_play(scene_song());
         const rgb sky = scene_sky_color();
@@ -253,6 +262,15 @@ static void place_player(Player *player, OotCamera *cam, int spawn, int revive)
 //   make DEFINES=-DAUTOPLAY_TEST=24  the Deku Tree: the compass room's switch raises the platforms
 //   make DEFINES=-DAUTOPLAY_TEST=25  the Deku Tree: room 5's sliding platform, spiked log and push block
 //   make DEFINES=-DAUTOPLAY_TEST=26  the Deku Tree: push the basement's block off its ledge
+//   make DEFINES=-DAUTOPLAY_TEST=27  the Deku Tree: fight a Deku Baba in the main hall
+//   make DEFINES=-DAUTOPLAY_TEST=28  the Deku Tree: room 5's Skulltula drops; strike its back
+//   make DEFINES=-DAUTOPLAY_TEST=29  the Deku Tree: a Gold Skulltula on room 3's bars
+//   make DEFINES=-DAUTOPLAY_TEST=30  the Deku Tree: the basement's three Deku Scrubs, shield up
+//   make DEFINES=-DAUTOPLAY_TEST=31  the Deku Tree: the Gohma eggs drop and hatch
+//   make DEFINES=-DAUTOPLAY_TEST=33  the basement: walk south from the scrubs, down to Gohma's chamber
+//   make DEFINES=-DAUTOPLAY_TEST=32  Gohma's chamber: walk in and watch her come down (AUTOPLAY_SUB=1:
+//                                     shoot her red eye, then slash her; AUTOPLAY_SUB=2: she starts
+//                                     on 1 health, then the heart container and the blue warp)
 //   make DEFINES=-DAUTOPLAY_TEST=22  Kokiri Forest: walk off Link's porch onto the ladder below,
 //                                     climb down a little and let go with A
 //   make DEFINES=-DAUTOPLAY_TEST=21  the Deku Tree: run and jump the 110-unit gap on the hall's
@@ -268,6 +286,7 @@ static void place_player(Player *player, OotCamera *cam, int spawn, int revive)
 //   make DEFINES=-DAUTOPLAY_TEST=8   (Kokiri Forest) the Deku Tree's meadow: walk up to a
 //                                     Withered Deku Baba, lock on and cut it down, then
 //                                     pick up the Deku Stick it leaves
+static const Player *autoplay_player;
 static void autoplay(int frame, u16 *held, u16 *down)
 {
     *down = 0;
@@ -341,6 +360,58 @@ static void autoplay(int frame, u16 *held, u16 *down)
 #elif AUTOPLAY_TEST == 25
     *held = 0;
     if (frame >= 60 && frame < 700) *held = KEY_UP | KEY_Y;    // push the block south
+#elif AUTOPLAY_TEST == 27
+    *held = 0;
+    if (frame >= 100 && frame % 40 == 0) *down = KEY_B;         // swing at it
+#elif AUTOPLAY_TEST == 28
+    *held = 0;
+    if (frame >= 200 && frame % 12 == 0 && foe_test_back_turned(autoplay_player)) *down = KEY_B;  // at its back
+#elif AUTOPLAY_TEST == 29 || AUTOPLAY_TEST == 31
+    *held = 0;
+    if (AUTOPLAY_TEST == 31 && frame >= 250 && frame % 25 == 0) *down = KEY_B;
+#elif AUTOPLAY_TEST == 30
+    *held = KEY_R;                                             // the Deku Shield up
+#elif AUTOPLAY_TEST == 33
+    *held = 0;
+    if (frame == 40) *down = KEY_A;                            // open the door
+    if (frame >= 200 && frame < 600) *held = KEY_UP;           // through it, south
+#elif AUTOPLAY_TEST == 32
+    *held = 0;
+#if defined(AUTOPLAY_SUB) && AUTOPLAY_SUB >= 1
+#if AUTOPLAY_SUB == 2
+    // The ending: she starts on 1 health; once she is gone, Link is put on
+    // her heart container, then (the message read) in the blue warp.
+    {
+        static int gone_at;
+        if (frame == 2) boss_test_set_health(1);
+        if (boss_test_gone()) {
+            Player *q = (Player *)autoplay_player;
+            if (!gone_at) gone_at = frame;
+            if (frame == gone_at + 420) { q->x = 141.0f; q->z = -84.0f; }
+            if (frame > gone_at + 540 && frame % 20 == 0) *down = KEY_A;   // through the message
+            if (frame == gone_at + 900) { q->x = 0.0f; q->z = 0.0f; }
+            return;
+        }
+    }
+#endif
+    // Aim at her whenever her eye is red and fire; sword when she is stunned.
+    {
+        const int red = boss_test_eye_red(), stunned = boss_test_stunned();
+        const int aiming = autoplay_player->state == PS_AIM;
+        if (aiming) {
+            boss_test_aim(autoplay_player);
+            if (red && frame % 4 == 0) *down = KEY_X;          // fire
+            else if (!red && frame % 4 == 2) *down = KEY_B;    // put the Slingshot away
+        } else if (red && !stunned) {
+            *down = KEY_X;                                     // take aim
+        } else if (stunned) {
+            // Z-target her and walk up to her eye, then slash.
+            *held = KEY_L;
+            if (boss_test_eye_dist(autoplay_player) > 45.0f) *held |= KEY_UP;
+            else if (frame % 9 == 0) *down = KEY_B;
+        }
+    }
+#endif
 #elif AUTOPLAY_TEST == 26
     *held = 0;
     if (frame >= 60 && frame < 1300) *held = KEY_UP | KEY_Y;   // push the block east along the ledge
@@ -438,7 +509,8 @@ int main(void)
     vramSetBankB(VRAM_B_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE); // palettes for A5I3 textures
     glEnable(GL_TEXTURE_2D);
-    const int textures_ok = link_model_init() && npc_init() && enemy_init() && ocarina_init() && scene_init();
+    const int textures_ok = link_model_init() && npc_init() && enemy_init() && boss_init() && fx_init() && ocarina_init() && scene_init();
+    sfx_init();                 // after scene_init (NitroFS); silent without the file
     glClearColor(4, 6, 12, 31);
     glClearPolyID(63);
     glClearDepth(0x7FFF);
@@ -535,7 +607,7 @@ int main(void)
         scene_enter_room(0);
         oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
     }
-#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST >= 23 && AUTOPLAY_TEST <= 26
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST >= 23 && AUTOPLAY_TEST <= 31
     if (use_scene && enter_scene(7)) {
         place_player(&player, &cam, 0, 0);
         static const struct { float x, y, z; s16 yaw; int room; } at[] = {
@@ -547,6 +619,11 @@ int main(void)
             { -739.0f, 820.0f, -147.0f, (s16)0xC000, 10 },  // 24: on the compass room's floor switch
             { -1365.0f, -870.0f, 1250.0f, (s16)0x8000, 5 }, // 25: north of room 5's block, facing it
             { -665.0f, -820.0f, -290.0f, 0x4000, 3 },        // 26: west of the basement's block, facing it
+            { -130.0f, 0.0f, 0.0f, (s16)0xD94F, 0 },         // 27: by a Deku Baba in the main hall
+            { -1360.0f, -880.0f, 1135.0f, (s16)0x8000, 5 },  // 28: under room 5's Skulltula
+            { -281.0f, -820.0f, -330.0f, (s16)0x8000, 3 },   // 29: facing a Skullwalltula
+            { -640.0f, -1880.0f, -650.0f, (s16)0x8000, 9 },  // 30: the three Deku Scrubs, shield up
+            { -1950.0f, -760.0f, 80.0f, 0, 7 },              // 31: under the Gohma eggs
         };
         const int k = AUTOPLAY_TEST - 23;
 #if defined(AUTOPLAY_SUB) && AUTOPLAY_SUB == 1
@@ -558,6 +635,24 @@ int main(void)
         player.ammo[ITEM_SLINGSHOT] = SEEDS_MAX;
         player.item = ITEM_SLINGSHOT;
         scene_enter_room(at[k].room);
+        oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    }
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 33
+    if (use_scene && enter_scene(7)) {   // the basement scrub room, the puzzle solved
+        place_player(&player, &cam, 0, 0);
+        dungeon_set_room_cleared(9);
+        player_init(&player, -880.0f, -1880.0f, -925.0f, (s16)0x905B);   // facing the door to room 11
+        scene_enter_room(9);
+        oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
+    }
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 32
+    if (use_scene && enter_scene(8)) {
+        place_player(&player, &cam, 0, 0);
+        player_init(&player, 150.0f, -640.0f, 350.0f, (s16)0xA000);   // where her encounter starts
+        player.have[ITEM_SLINGSHOT] = 1;
+        player.ammo[ITEM_SLINGSHOT] = SEEDS_MAX;
+        player.item = ITEM_SLINGSHOT;
+        scene_enter_room(1);
         oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
     }
 #elif defined(AUTOPLAY_TEST) && (AUTOPLAY_TEST == 20 || AUTOPLAY_TEST == 22)
@@ -588,6 +683,7 @@ int main(void)
 #endif
     int fade = 0;                 // > 0: fading out to a new scene, < 0: fading in
     int next_scene = 0, next_spawn = 0;
+    int emerald_pending = 0;     // the Kokiri's Emerald message after the blue warp
     int reviving = 0;             // the fade is a Game Over: come back at the entrance
     int exit_armed = 0;           // exits work once Link has stood off them
     int talk_hint = 0;            // 1: A speaks, 2: A reads a sign
@@ -630,6 +726,7 @@ int main(void)
         u16 down = keysDown();
 #ifdef AUTOPLAY_TEST
         static int autoplay_frame;
+        autoplay_player = &player;
         autoplay(++autoplay_frame, &held, &down);
 #if AUTOPLAY_TEST == 5
         // Test rocks: 0 = from the far side of Link (his front), 0x8000 = behind.
@@ -774,6 +871,8 @@ int main(void)
             }
             projectiles_update(&player, use_scene);
             enemy_step(&player, use_scene);
+            if (use_scene) boss_step(&player);
+            fx_step();
             // OOT's camera runs once per 20 Hz game frame. Locked on, it keeps
             // Link and the target in view; Z with nothing targeted keeps it
             // behind Link.
@@ -800,6 +899,14 @@ int main(void)
             next_spawn = current_spawn;
             reviving = 1;
         }
+        if (use_scene && fade == 0 && boss_warp_taken()) {
+            // DoorWarp1: Gohma's blue warp leads out to the Deku Tree, who
+            // gives Link the Kokiri's Emerald (the cutscene is a message here).
+            fade = FADE_FRAMES * 2;
+            next_scene = 0;
+            next_spawn = 1;             // in front of the Deku Tree
+            emerald_pending = 1;
+        }
         if (use_scene && fade == 0) {
             int ts, tsp;
             if (!scene_exit_at(player.x, player.y, player.z, 15.0f, 22.0f, &ts, &tsp))
@@ -814,6 +921,11 @@ int main(void)
             // Black: load the next scene and place Link at its spawn.
             if (reviving || enter_scene(next_scene))
                 place_player(&player, &cam, next_spawn, reviving);
+            if (emerald_pending) {
+                emerald_pending = 0;
+                player.have_emerald = 1;
+                text_start(0x0080);     // You got the Kokiri's Emerald!
+            }
             reviving = 0;
             exit_armed = 0;
             fade = -FADE_FRAMES;
@@ -857,7 +969,36 @@ int main(void)
                        (int)player.jump_speed, (int)(player.jump_speed * 10) % 10, (int)dist, (int)drop);
             }
 #endif
-#if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST >= 23 && AUTOPLAY_TEST <= 26
+#if defined(AUTOPLAY_TEST) && (AUTOPLAY_TEST == 27 || AUTOPLAY_TEST == 28 || AUTOPLAY_TEST == 32)
+            {
+                int pl, fl, last;
+                const int ok = sfx_stats(&pl, &fl, &last);
+                STATUS(13, "sfx %s %d ok %d fail last %d", ok ? "on" : "OFF", pl, fl, last);
+                int fs, fl2, ft;
+                fx_stats(&fs, &fl2, &ft);
+                STATUS(12, "fx %d spawned %d live tex %d", fs, fl2, ft);
+            }
+#endif
+#if defined(AUTOPLAY_TEST) && AUTOPLAY_TEST == 32
+            {
+                char dbg[40];
+                boss_debug(dbg, sizeof(dbg));
+                STATUS(12, "%s", dbg);
+            }
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST >= 27 && AUTOPLAY_TEST <= 31
+            {
+                char dbg[40];
+                foe_debug(dbg, sizeof(dbg));
+#if AUTOPLAY_TEST == 28
+                {
+                    int fs, fl2, ft;
+                    fx_stats(&fs, &fl2, &ft);
+                    snprintf(dbg, sizeof(dbg), "fx %d spawned %d live tex %d", fs, fl2, ft);
+                }
+#endif
+                STATUS(12, "%s", dbg);
+            }
+#elif defined(AUTOPLAY_TEST) && AUTOPLAY_TEST >= 23 && AUTOPLAY_TEST <= 26
             {
                 char dbg[40];
                 dungeon_debug(dbg, sizeof(dbg));
@@ -997,6 +1138,18 @@ int main(void)
                 oot_camera_init(&cam, player.x, player.y, player.z, player.shape_yaw);
             }
         }
+        // Sound effects are heard from the camera.
+        {
+            // Health_IsCritical: one heart or less (with up to five hearts)
+            // beeps the alarm with the beating heart, about every second.
+            static int alarm;
+            if (player.health > 0 && player.health <= 16 && player.health_capacity <= 80 && player.state != PS_DEAD) {
+                if (++alarm >= 60) { alarm = 0; sfx_play(SFX_LOW_HEALTH, 90, 64); }
+            } else {
+                alarm = 50;
+            }
+        }
+        sfx_set_listener(eye[0], eye[1], eye[2], (s16)(atan2f(at[0] - eye[0], at[2] - eye[2]) * (32768.0f / 3.14159265f)));
         gluLookAt(eye[0] * OOT_TO_DS, eye[1] * OOT_TO_DS, eye[2] * OOT_TO_DS,
                   at[0] * OOT_TO_DS, at[1] * OOT_TO_DS, at[2] * OOT_TO_DS,
                   0.0f, 1.0f, 0.0f);
@@ -1030,6 +1183,8 @@ int main(void)
             const float len = sqrtf(fx * fx + fy * fy + fz * fz);
             sent += npc_draw(eye[0], eye[1], eye[2], fx / len, fy / len, fz / len);
             sent += enemy_draw(eye[0], eye[1], eye[2], fx / len, fy / len, fz / len);
+            sent += boss_draw(eye);
+            sent += fx_draw(eye);
             // The arrow over the next target and the lock-on reticle.
             attention_draw(&attention, eye, at, fovy, near_z);
         }
@@ -1045,6 +1200,7 @@ int main(void)
         // Polygon/vertex RAM use this frame (the DS caps them at 2048/6144).
         glGetInt(GL_GET_POLYGON_RAM_COUNT, &polygons);
         glGetInt(GL_GET_VERTEX_RAM_COUNT, &vertices);
+        enemy_note_polygons(polygons);
         // W-buffering gives better depth precision for the 3D scene. The
         // pre-rendered rooms' background depth is in Z-buffer form.
         glFlush(scene_is_prerendered() ? 0 : GL_WBUFFERING);

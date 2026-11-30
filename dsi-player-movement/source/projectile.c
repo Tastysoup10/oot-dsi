@@ -5,6 +5,7 @@
 // this prototype has the player actor but not EnArrow, which flies the nut.
 #include <math.h>
 #include "projectile.h"
+#include "sfx.h"
 #include "scene.h"
 #include "hud.h"
 
@@ -38,7 +39,7 @@ typedef struct {
 } Projectile;
 
 static Projectile list[MAX_PROJECTILES];
-static int flash;
+static int flash, burst_now;
 static int nut_texture;
 
 void projectiles_textures_unload(void)
@@ -122,6 +123,7 @@ static int hits_scene(Projectile *q, float ox, float oz, int has_scene)
 void projectiles_update(Player *p, int has_scene)
 {
     if (flash > 0) flash--;
+    burst_now = 0;
     for (int i = 0; i < MAX_PROJECTILES; i++) {
         Projectile *q = &list[i];
         if (q->kind == KIND_NONE) continue;
@@ -165,6 +167,8 @@ void projectiles_update(Player *p, int has_scene)
                 q->kind = KIND_BURST;
                 q->timer = 0;
                 flash = FLASH_STEPS;
+                burst_now = 1;
+                sfx_play(SFX_DEKU_NUT, 127, 64);
             } else {
                 q->kind = KIND_NONE;
             }
@@ -173,6 +177,8 @@ void projectiles_update(Player *p, int has_scene)
         if (q->travelled > ROCK_RANGE) q->kind = KIND_NONE;
     }
 }
+
+int projectiles_nut_burst(void) { return burst_now; }
 
 int projectiles_flash(void)
 {

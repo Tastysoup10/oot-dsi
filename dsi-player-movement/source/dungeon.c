@@ -6,6 +6,10 @@
 #include "dungeon.h"
 #include "scene.h"
 #include "text.h"
+#include "enemy.h"
+#include "foe.h"
+#include "boss.h"
+#include "sfx.h"
 
 #define MAX_DOORS    16
 #define MAX_TORCHES  16
@@ -27,9 +31,89 @@ static int flag_get(int f) { return f >= 0 && f < 64 && (switch_flags >> f) & 1;
 static void flag_set(int f) { if (f >= 0 && f < 64) switch_flags |= 1ull << f; }
 static void flag_clear(int f) { if (f >= 0 && f < 64) switch_flags &= ~(1ull << f); }
 
-// Flags_GetClear: every enemy of the room is gone. The Deku Tree's enemies
-// are not in yet, so its rooms count as cleared.
-static int room_clear(int room) { (void)room; return 1; }
+// Room clear flags (Flags_GetClear): set once every enemy of the room is
+// gone (Flags_GetTempClear), or by the scrub puzzle.
+static u32 clear_flags;
+int dungeon_room_cleared(int room) { return room >= 0 && room < 32 && ((clear_flags >> room) & 1); }
+void dungeon_set_room_cleared(int room) { if (room >= 0 && room < 32) clear_flags |= 1u << room; }
+
+static int room_clear(int room)
+{
+    if (dungeon_room_cleared(room)) return 1;
+    if (!foe_room_clear(room) || enemy_karebaba_alive_in_room(scene_current(), room)) return 0;
+    dungeon_set_room_cleared(room);
+    return 1;
+}
+
+// ---- Collectibles (EnItem00) ---------------------------------------------------
+
+#define MAX_DROPS 16
+typedef struct {
+    int active, kind, timer, fixed;
+    float pos[3], vel_y;
+    s16 spin;
+} Drop;
+static Drop drops[MAX_DROPS];
+
+static void add_drop(int kind, float x, float y, float z, int fixed)
+{
+    for (int i = 0; i < MAX_DROPS; i++) {
+        Drop *d = &drops[i];
+        if (d->active) continue;
+        *d = (Drop){ .active = 1, .kind = kind, .fixed = fixed, .pos = { x, y, z } };
+        // EnItem00_Init with a random drop: it pops up (velocity 8, gravity
+        // -0.9 at 20 Hz) and lasts 15 seconds, blinking at the end.
+        if (!fixed) d->vel_y = 8.0f;
+        d->timer = fixed ? -1 : 300;
+        return;
+    }
+}
+
+void dungeon_spawn_drop(int kind, float x, float y, float z) { add_drop(kind, x, y, z, 0); }
+
+static void update_drops(Player *p)
+{
+    for (int i = 0; i < MAX_DROPS; i++) {
+        Drop *d = &drops[i];
+        if (!d->active) continue;
+        d->spin = (s16)(d->spin + 0x3C0);
+        if (!d->fixed) {
+            d->vel_y -= 0.9f;
+            if (d->vel_y < -15.0f) d->vel_y = -15.0f;
+            d->pos[1] += d->vel_y;
+            float fy;
+            if (scene_floor_height(d->pos[0], d->pos[2], d->pos[1] + 30.0f, &fy) && d->pos[1] <= fy) {
+                d->pos[1] = fy;
+                d->vel_y = 0.0f;
+            }
+            if (--d->timer <= 0) { d->active = 0; continue; }
+        }
+        // Touching Link collects it.
+        const float dx = d->pos[0] - p->x, dz = d->pos[2] - p->z;
+        if (dx * dx + dz * dz < 30.0f * 30.0f && d->pos[1] > p->y - 20.0f && d->pos[1] < p->y + 50.0f &&
+            p->state != PS_DEAD) {
+            sfx_play(d->kind == DROP_HEART ? SFX_HEART : SFX_GET_ITEM, 110, 64);
+            switch (d->kind) {
+            case DROP_HEART:
+                p->health += 16;
+                if (p->health > p->health_capacity) p->health = p->health_capacity;
+                break;
+            case DROP_NUTS:
+                p->ammo[ITEM_DEKU_NUT] += 5;
+                if (p->ammo[ITEM_DEKU_NUT] > 20) p->ammo[ITEM_DEKU_NUT] = 20;
+                break;
+            case DROP_SEEDS:
+                p->ammo[ITEM_SLINGSHOT] += 5;
+                if (p->ammo[ITEM_SLINGSHOT] > SEEDS_MAX) p->ammo[ITEM_SLINGSHOT] = SEEDS_MAX;
+                break;
+            case DROP_STICK:
+                if (p->ammo[ITEM_DEKU_STICK] < 10) p->ammo[ITEM_DEKU_STICK]++;
+                break;
+            }
+            d->active = 0;
+        }
+    }
+}
 
 // ---- Actors -----------------------------------------------------------------------
 
@@ -41,6 +125,7 @@ typedef struct {
     float lift, vel;        // slid up by `lift` (0..200), at `vel` per game frame
     int state;
     float bars;             // barsClosedAmount: 0 open, 1 barred
+    int was_barred;
 } Door;
 
 typedef struct {
@@ -144,12 +229,14 @@ void dungeon_set_scene(int scene)
     if (scene != flags_scene) {
         switch_flags = 0;
         treasure_flags = 0;
+        clear_flags = 0;
         has_map = has_compass = 0;
         flags_scene = scene;
     }
     door_count = torch_count = web_count = 0;
     chest_count = switch_count = 0;
     plats_reset();
+    memset(drops, 0, sizeof(drops));
     prompt_chest = active_chest = -1;
     item_shown = 0;
     memset(seeds, 0, sizeof(seeds));
@@ -231,6 +318,8 @@ void dungeon_set_scene(int scene)
                 continue;
             }
             switch_count++;
+        } else if (a->kind == SCENE_ACTOR_ITEM00) {
+            if ((a->params & 0xFF) == 3) add_drop(DROP_HEART, a->x, a->y, a->z, 1);   // ITEM00_RECOVERY_HEART
         } else if (a->kind >= SCENE_ACTOR_LIFT) {
             place_plats(a);
         } else if (a->kind == SCENE_ACTOR_WEB && web_count < MAX_WEBS) {
@@ -294,6 +383,7 @@ static void open_door(int i, Player *p, int side)
     player_start_door(p, yaw, p->x - side * 120.0f * s, p->z - side * 120.0f * c);
     d->state = DOOR_OPENING;
     d->vel = 0.0f;
+    sfx_play(SFX_DOOR_OPEN, 110, 64);
     active_door = i;
     scene_set_room_open(d->transition, 1);
 }
@@ -312,7 +402,13 @@ static void update_doors(Player *p)
         if (d->state == DOOR_CLOSED) {
             // DoorShutter_UpdateBarsClosed: the bars slide in or out at 0.2
             // a game frame.
-            if (game_frame()) d->bars = step_to(d->bars, door_barred(d) ? 1.0f : 0.0f, 0.2f);
+            if (game_frame()) {
+                // The bars lifting (a room cleared, a switch): the puzzle chime.
+                const int barred = door_barred(d);
+                if (d->was_barred && !barred && d->bars > 0.0f) sfx_play(SFX_CORRECT, 127, 64);
+                d->was_barred = barred;
+                d->bars = step_to(d->bars, barred ? 1.0f : 0.0f, 0.2f);
+            }
             if (p->state == PS_GROUND && prompt_door < 0 && d->bars == 0.0f && !door_barred(d) &&
                 door_side(d, p) != 0)
                 prompt_door = i;
@@ -329,6 +425,7 @@ static void update_doors(Player *p)
             }
         } else if (d->state == DOOR_OPEN) {
             if (i == active_door && (p->door_done || p->state != PS_DOOR)) {
+                sfx_play(SFX_DOOR_CLOSE, 110, 64);
                 d->state = DOOR_CLOSING;
                 d->vel = 0.0f;
             }
@@ -397,7 +494,11 @@ static void update_chests(Player *p)
     for (int i = 0; i < chest_count; i++) {
         Chest *c = &chests[i];
         if (c->opening) {
+            // The lid starts to lift a third of the way through Link's move.
+            const float before = c->frame;
             c->frame += 1.5f * (1.0f / 3.0f);
+            const float lift = (scene_chest_lid_frames() - 1) * 0.3f;
+            if (before < lift && c->frame >= lift) sfx_play(SFX_CHEST_OPEN, 127, 64);
             if (c->frame >= scene_chest_lid_frames() - 1) {
                 c->frame = scene_chest_lid_frames() - 1;
                 c->opening = 0;
@@ -445,10 +546,12 @@ static void update_switch(Switch *w, const Player *p)
         float target = w->scale_y;
         if (!w->down) {
             if ((w->sub == SUB_ONCE && on) || (w->sub == SUB_TOGGLE && on && !w->was_on)) {
+                sfx_play(SFX_FOOT_SWITCH, 127, 64);
                 w->down = 1;
                 switch_on(w);
             }
         } else if (w->sub == SUB_TOGGLE && on && !w->was_on) {
+            sfx_play(SFX_FOOT_SWITCH, 127, 64);
             w->down = 0;
             flag_clear(w->flag);
         } else if (w->sub == SUB_ONCE && !flag_get(w->flag)) {
@@ -492,6 +595,7 @@ static int seed_hits_eye(Switch *w, const float a[3], const float b[3], s16 yaw)
         e2 += e * e;
     }
     if (e2 > w->radius * w->radius) return 0;
+    sfx_play(SFX_FOOT_SWITCH, 127, 64);
     if (flag_get(w->flag)) {
         if (w->sub == SUB_TOGGLE) flag_clear(w->flag);
     } else {
@@ -506,6 +610,7 @@ static int seed_hits_eye(Switch *w, const float a[3], const float b[3], s16 yaw)
 // at the end; it stops at walls and closes eye switches.
 static void shoot_seed(const Player *p)
 {
+    boss_note_shot();     // Player unk_A73
     float eye[3], dir[3];
     player_aim_ray(p, eye, dir);
     for (int i = 0; i < MAX_SEEDS; i++) {
@@ -544,6 +649,8 @@ static void update_seeds(void)
             }
         }
         if (q->active && seed_hits_plats(from, to)) q->active = 0;
+        if (q->active && foe_seed_hit(from, to)) q->active = 0;
+        if (q->active && boss_seed_hit(from, to)) q->active = 0;
         if (!q->active) continue;
         if (scene_camera_clip(from, to)) {      // a wall or floor
             dbg_stop[0] = (int)to[0]; dbg_stop[1] = (int)to[1]; dbg_stop[2] = (int)to[2];
@@ -577,10 +684,12 @@ static void update_torch(Torch *t, Player *p, const float *tip)
         const float dx = tip[0] - a->x, dy = tip[1] - a->y - 67.0f, dz = tip[2] - a->z;
         if (dx * dx + dy * dy + dz * dz < 20.0f * 20.0f) {
             if (t->lit_timer != 0) {
+                if (p->stick_fire == 0) sfx_play(SFX_TORCH, 110, 64);
                 player_light_stick(p);
                 if (t->lit_timer >= 0 && t->lit_timer < 50 * scale + 100 && t->type != 0)
                     t->lit_timer = 50 * scale + 100;
             } else if (t->type != 0 && p->stick_fire != 0) {
+                sfx_play_at(SFX_TORCH, a->x, a->y + 67.0f, a->z);
                 if (p->stick_fire < 200) p->stick_fire = 200;
                 if (count == 0) {
                     t->lit_timer = -1;
@@ -1146,6 +1255,7 @@ u16 dungeon_input(Player *p, u16 down)
         player_start_chest(p, c->a->x - s * 29.4343f, c->a->z - co * 29.4343f, c->a->rot_y);
         c->opening = 1;
         c->frame = 0.0f;
+        sfx_play(SFX_CHEST_UNLOCK, 127, 64);
         treasure_flags |= 1u << c->flag;
         active_chest = prompt_chest;
         prompt_chest = -1;
@@ -1177,6 +1287,7 @@ void dungeon_update(Player *p)
     }
     for (int i = 0; i < plat_count; i++) plat_sync(&plats[i], p);
     if (!game_frame()) return;
+    update_drops(p);
     for (int i = 0; i < switch_count; i++) update_switch(&switches[i], p);
     float tip_pos[3];
     const float *tip = player_stick_tip(p, tip_pos) ? tip_pos : NULL;
@@ -1221,6 +1332,14 @@ int dungeon_draw(const Player *p, const float eye[3], float world_to_ds)
 {
     if (scene_model_count() == 0) return 0;
     int sent = 0;
+    for (int i = 0; i < MAX_DROPS; i++) {
+        const Drop *d = &drops[i];
+        if (!d->active || (d->timer >= 0 && d->timer < 60 && (d->timer & 2))) continue;
+        // EnItem00_DrawCollectible: a picture turned to the camera (hearts spin).
+        const s16 yaw = d->kind == DROP_HEART ? d->spin : yaw_to(d->pos[0], d->pos[2], eye[0], eye[2]);
+        sent += draw_at(DUNGEON_MODEL_DROP_HEART + d->kind, d->pos[0], d->pos[1] + (d->kind == DROP_HEART ? 8.6f : 9.6f),
+                        d->pos[2], 0, yaw, 0, 1.0f, 1.0f, 1.0f, world_to_ds);
+    }
     if (has_mouth)
         sent += draw_at(DUNGEON_MODEL_TREEMOUTH, MOUTH_X, MOUTH_Y, MOUTH_Z, 0, 0, 0, 1.0f, 1.0f, 1.0f, world_to_ds);
     for (int i = 0; i < door_count; i++) {

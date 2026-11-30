@@ -25,7 +25,7 @@
 
 #if MUSIC_PRESENT
 
-#define MAX_VOICES 16
+#define MAX_VOICES 12        // the other 4 hardware channels are for sound effects (sfx.c)
 #define CHANNELS 16
 #define ENV_UNITS_PER_FRAME (240.0f / 60.0f)
 // The DS mixer sums the 16 channels and its output is already at full scale
@@ -275,6 +275,14 @@ void music_start(void)
 
 void music_play(int index)
 {
+    if (index == MUSIC_SONG_NONE && song_index >= 0) {
+        // Silence: the sequence stops and its samples are freed.
+        stop_sequence_voices();
+        started = 0;
+        song_index = -1;
+        load_song(-1);
+        return;
+    }
     if (index < 0 || index >= MUSIC_SONG_COUNT || index == song_index) return;
     soundEnable();
     stop_sequence_voices();

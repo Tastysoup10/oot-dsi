@@ -9,6 +9,9 @@
 #include "scene.h"
 #include "npc.h"
 #include "enemy.h"
+#include "boss.h"
+#include "sfx.h"
+#include "fx.h"
 #include "projectile.h"
 #include "ocarina.h"
 
@@ -131,6 +134,8 @@ static void game_textures_unload(void)
     scene_textures_unload();
     npc_textures_unload();
     enemy_textures_unload();
+    boss_textures_unload();
+    fx_textures_unload();
     projectiles_textures_unload();
     ocarina_textures_unload();
 }
@@ -140,6 +145,8 @@ static void game_textures_load(void)
     scene_textures_load();
     npc_textures_load();
     enemy_textures_load();
+    boss_textures_load();
+    fx_textures_load();
     projectiles_init();
     ocarina_textures_load();
 }
@@ -161,6 +168,7 @@ void pause_open(int room)
         captured = 1;
     }
     state = ST_CAPTURE;
+    sfx_play(SFX_MENU_OPEN, 110, 64);
 }
 
 // KaleidoSetup_Update: open on the page to the right of Select Item and
@@ -194,6 +202,7 @@ static void finish_closing(void)
 
 static void setup_switch(int dir)
 {
+    sfx_play(SFX_CURSOR, 100, 64);    // NA_SE_SY_WIN_SCROLL_LEFT/RIGHT are close to it
     next_page = dir > 0 ? page_right[page] : page_left[page];
     switch_dir = dir;
     switch_timer = 0;
@@ -260,6 +269,7 @@ static void handle_input(Player *p, u16 held, u16 down)
 {
     if (down & KEY_START) {
         // Close: the pages fold away (PAUSE_STATE_CLOSING).
+        sfx_play(SFX_MENU_CLOSE, 110, 64);
         state = ST_CLOSING;
         return;
     }
@@ -280,12 +290,19 @@ static void handle_input(Player *p, u16 held, u16 down)
     if (pressed & KEY_DOWN) dy = 1;
 
     if (page == PAGE_ITEM) {
+        const int before = cursor[PAGE_ITEM];
         if (dx || dy) move_item_cursor(dx, dy, p);
+        if (cursor[PAGE_ITEM] != before) sfx_play(SFX_CURSOR, 100, 64);
         // A C button (here X) puts the item under the cursor on it.
         const int item = item_slots[cursor[PAGE_ITEM]];
-        if ((down & KEY_X) && item >= 0 && p->have[item]) p->item = (PlayerItem)item;
+        if ((down & KEY_X) && item >= 0 && p->have[item]) {
+            p->item = (PlayerItem)item;
+            sfx_play(SFX_DECIDE, 110, 64);
+        }
     } else if (page == PAGE_EQUIP) {
+        const int before = cursor[PAGE_EQUIP];
         if (dx || dy) move_equip_cursor(dx, dy, p);
+        if (cursor[PAGE_EQUIP] != before) sfx_play(SFX_CURSOR, 100, 64);
     }
 }
 

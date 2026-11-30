@@ -187,7 +187,9 @@ def main():
         signs += parse_signs(root, folder, index)
     # The messages of the items the Deku Tree's chests hold (sGetItemTable):
     # the Slingshot, the dungeon map, the compass, a recovery heart.
-    item_messages = {0x0030, 0x0066, 0x0067, 0x0055}
+    # The Deku Tree's Deku Scrubs (Actor_SetTextWithPrefix: 0x1000 | params >> 8).
+    item_messages = {0x0030, 0x0066, 0x0067, 0x0055, 0x101A, 0x109B, 0x109C,
+                     0x0080, 0x00C6}   # the Kokiri's Emerald, Gohma's Heart Container
     wanted = sorted({t for t in convert_npcs.all_talk_ids() if t} | {s["text"] for s in signs} | item_messages)
     unknown, encoded, missing = set(), {}, []
     queue = list(wanted)

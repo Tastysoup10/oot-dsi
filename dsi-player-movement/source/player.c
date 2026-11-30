@@ -6,6 +6,8 @@
 // game frame to this prototype's 60 Hz steps (per-frame steps x 1/3).
 #include <math.h>
 #include "player.h"
+#include "sfx.h"
+#include "fx.h"
 #include "scene.h"
 
 #define PI 3.14159265358979323846f
@@ -378,6 +380,8 @@ static void start_fall_pose(Player *p)
 // current speed and direction (Player_Action_Roll steers it).
 static void start_roll(Player *p)
 {
+    sfx_play(SFX_ROLL, 110, 64);
+    fx_dust(p->x, p->y, p->z, 2);
     p->state = PS_ROLL;
     p->grounded = 1;
     p->vel_y = 0.0f;
@@ -428,6 +432,8 @@ static void enter_air(Player *p, int jump)
         p->jump_hold = 1;
         p->jump_vel = p->vel_y;
         play_clip(p, run_jump ? LINK_ANIM_RUN_JUMP : LINK_ANIM_JUMP, JUMP_ANIM_SPEED, 0, 0);
+        sfx_play(SFX_JUMP, 100, 64);
+        sfx_play(SFX_VO_JUMP, 127, 64);
     } else {
         // actionVar2 = 0: the falling pose from the first falling frame.
         p->vel_y = 0.0f;
@@ -720,7 +726,8 @@ static void set_intangible(Player *p, int timer)
 // Link is out of health afterwards.
 static int take_damage(Player *p, int damage)
 {
-    if (p->invincibility == 0) {
+    if (p->invincibility == 0 && damage > 0) {
+        sfx_play(SFX_VO_DAMAGE, 127, 64);
         p->health -= damage;
         if (p->health < 0) p->health = 0;
         if (p->health > p->health_capacity) p->health = p->health_capacity;
@@ -790,6 +797,8 @@ static int melee_held(const Player *p) { return p->sword_out || p->stick_held; }
 // func_8083BA90: leap forward with the weapon raised (PLAYER_MWA_JUMPSLASH_START).
 static void start_jump_slash(Player *p, float speed, float vel_y)
 {
+    sfx_play(SFX_SWORD_SWING, 127, 64);
+    sfx_play(SFX_VO_ATTACK, 127, 64);
     p->state = PS_JUMP_SLASH;
     p->grounded = 0;
     p->fall_start_y = p->y;
@@ -934,6 +943,7 @@ static void update_air(Player *p, int has_scene, float limit, int stick_dir, u16
             start_roll(p);      // a longer drop with the stick forward rolls (and takes no damage)
             return;
         } else anim = LINK_ANIM_LANDING;
+        if (fall > 40.0f) fx_dust(p->x, p->y, p->z, 2);
         p->hop = 0;
         p->jump_hold = 0;
         p->grab_jump = 0;
@@ -1393,6 +1403,9 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         // stick (always the forward slash). Not while shielding
         // (Player_ActionHandler_7).
         p->state = PS_ATTACK;
+        sfx_play(SFX_SWORD_SWING, 127, 64);
+        if (++p->swing_count & 1) sfx_play(SFX_VO_ATTACK, 127, 64);
+        if ((down & KEY_B) && !p->sword_out) sfx_play(SFX_SWORD_PICKOUT, 100, 64);
         if (down & KEY_B) {
             p->sword_out = 1;
             p->stick_held = 0;
@@ -1412,6 +1425,7 @@ static void update_ground(Player *p, s16 cam_yaw, u16 held, u16 down, int has_sc
         // func_80834380 / CAM_MODE_AIM_CHILD: the Slingshot comes out and
         // the view goes to Link's eyes, aimed where he faces.
         p->state = PS_AIM;
+        sfx_play(SFX_SLING_DRAW, 110, 64);
         p->stick_held = 0;
         p->sword_out = 0;
         p->speed = 0.0f;
@@ -1602,6 +1616,7 @@ static void check_stick_break(Player *p, int has_scene)
     scene_push_walls(&x, &z, p->y + 25.0f, 6.0f, &w);
     if (!w.hit) return;
     if (p->ammo[ITEM_DEKU_STICK] > 0) p->ammo[ITEM_DEKU_STICK]--;
+    sfx_play(SFX_STICK_BREAK, 127, 64);
     p->stick_held = 0;
     p->stick_broke = 1;
 }
@@ -1617,6 +1632,8 @@ static void update_attack(Player *p, u16 down, int has_scene)
         p->combo_queued = 0;
     } else if (p->clip == LINK_ANIM_SLASH_END && p->combo_queued && p->clip_frame < 4.0f) {
         play_clip(p, LINK_ANIM_COMBO, 1.0f, 0, 0);       // second press: combo finisher
+        sfx_play(SFX_SWORD_SWING, 127, 64);
+        sfx_play(SFX_VO_ATTACK, 127, 64);
         p->combo_queued = 0;
     } else if (p->clip == LINK_ANIM_COMBO && done) {
         play_clip(p, LINK_ANIM_COMBO_END, 1.0f, 0, 0);
@@ -1643,6 +1660,9 @@ static int shielding(const Player *p)
 static void shield_bounce(Player *p)
 {
     const int upper = p->state == PS_GROUND;
+    sfx_play(SFX_SHIELD_REFLECT, 127, 64);
+    fx_hit(FX_HIT_METAL, p->x + sinf(angle_to_rad(p->shape_yaw)) * 15.0f, p->y + 25.0f,
+           p->z + cosf(angle_to_rad(p->shape_yaw)) * 15.0f);
     p->shield_hit_upper = upper;
     p->state = PS_SHIELD_HIT;
     p->speed = SHIELD_RECOIL_SPEED;
@@ -2287,6 +2307,7 @@ static void update_chest(Player *p)
             // which stays on its last frame) while its text shows.
             p->state = PS_GET_ITEM;
             p->get_item_up = 1;
+            sfx_play(SFX_GET_ITEM, 110, 64);
             play_clip(p, LINK_ANIM_GET_ITEM, ANIM_ADJUSTED, 0, 0);
         }
         return;
@@ -2345,6 +2366,7 @@ static void update_aim(Player *p, u16 held, u16 down)
     if (p->aim_cooldown > 0) p->aim_cooldown--;
     if ((down & KEY_X) && p->aim_cooldown == 0 && p->ammo[ITEM_SLINGSHOT] > 0) {
         p->ammo[ITEM_SLINGSHOT]--;
+        sfx_play(SFX_SLING_SHOT, 127, 64);
         p->shoot_request = 1;
         p->aim_cooldown = SHOT_COOLDOWN;
     }
@@ -2392,6 +2414,14 @@ static void update_stick_fire(Player *p)
 void player_update(Player *p, s16 cam_yaw, u16 held, u16 down, int has_scene, float limit)
 {
     p->frame_tick++;
+    // Footsteps (the walk animations' sound frames, about one a step).
+    if (p->state == PS_GROUND && p->grounded && !p->in_water && p->speed > 0.5f) {
+        p->step_dist += p->speed * DT;
+        if (p->step_dist >= 35.0f) {
+            p->step_dist = 0.0f;
+            sfx_play(SFX_STEP, p->speed > 3.0f ? 90 : 60, 64);
+        }
+    }
     int dx = 0, dy = 0;
     if (held & KEY_LEFT)  dx -= 1;
     if (held & KEY_RIGHT) dx += 1;

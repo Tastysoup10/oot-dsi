@@ -16,8 +16,11 @@ npc_model.h
 text_model.h
 hud_model.h
 enemy_model.h
+fx_model.h
+boss_model.h
 pause_model.h
 ocarina_model.h
 # Converted 3D scenes for the ROM's file system (scripts/convert_scene.py)
 dsi-*/nitrofs/scenes/
 dsi-*/nitrofs/music/
+dsi-*/nitrofs/sfx/

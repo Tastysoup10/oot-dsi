@@ -61,14 +61,15 @@ DAY_LIGHT_SETTING = 1    # outdoor scenes: 0 dawn, 1 day, 2 dusk, 3 night (indoo
 # The scenes converted by default: Kokiri Forest, the buildings it leads to and
 # the Deku Tree. NPC and enemy placements refer to scenes by index: append.
 DEFAULT_SCENES = ["overworld/spot04", "indoors/link_home", "shops/kokiri_shop", "indoors/kokiri_home",
-                  "indoors/kokiri_home3", "indoors/kokiri_home4", "indoors/kokiri_home5", "dungeons/ydan"]
+                  "indoors/kokiri_home3", "indoors/kokiri_home4", "indoors/kokiri_home5", "dungeons/ydan",
+                  "dungeons/ydan_boss"]
 # Entrance names (ENTR_<SCENE>_<spawn>[_<layer>]) to scene folders, from the
 # decompilation's scene table.
 ENTRANCE_SCENES = {
     "KOKIRI_FOREST": "overworld/spot04", "LINKS_HOUSE": "indoors/link_home", "KOKIRI_SHOP": "shops/kokiri_shop",
     "KNOW_IT_ALL_BROS_HOUSE": "indoors/kokiri_home", "TWINS_HOUSE": "indoors/kokiri_home3",
     "MIDOS_HOUSE": "indoors/kokiri_home4", "SARIAS_HOUSE": "indoors/kokiri_home5",
-    "DEKU_TREE": "dungeons/ydan", "LOST_WOODS": "overworld/spot10",
+    "DEKU_TREE": "dungeons/ydan", "DEKU_TREE_BOSS": "dungeons/ydan_boss", "LOST_WOODS": "overworld/spot10",
 }
 # Pre-rendered scenes: DS units (world * OOT_TO_DS) and depth settings. The
 # DS projection for them must use the same near/far (exported to the header).
@@ -93,6 +94,9 @@ TRANSITION_KINDS = {"ACTOR_DOOR_SHUTTER": 0, "ACTOR_EN_HOLL": 1, "ACTOR_EN_DOOR"
 # (for torches). Every 3D scene's file has the same slots, as chunks of room
 # MODEL_ROOM (textures kept in VRAM with the scene); a model the scene's
 # actors do not use is an empty chunk.
+DROP_STATE = {"combine": combine_mode(["G_CC_MODULATEIA", "G_CC_PASS2"]), "tex_on": True,
+              "mode": ["G_RM_AA_ZB_TEX_EDGE", "G_RM_AA_ZB_TEX_EDGE2"]}
+
 DUNGEON_MODELS = [
     (["gDTDungeonDoor1DL"], 1.0, False, "ACTOR_DOOR_SHUTTER"),   # DOORSHUTTER_GFX_DEKU_TREE_1
     (["gDTDungeonDoor2DL"], 1.0, False, "ACTOR_DOOR_SHUTTER"),   # DOORSHUTTER_GFX_DEKU_TREE_2
@@ -136,6 +140,15 @@ DUNGEON_MODELS = [
     (["gDTRollingSpikeTrapDL"], 0.1, False, "ACTOR_BG_YDAN_MARUTA"),
     (["gPushBlockDL"], 0.1, False, ("ACTOR_OBJ_OSHIHIKI", "ACTOR_OBJ_MAKEOSHIHIKI"),
      {"seg_tex": {0x08: "gPushBlockSilverTex"}, "env": (110 / 255.0, 86 / 255.0, 40 / 255.0), "env_a": 1.0}),
+    # Collectibles enemies drop (Gfx_SetupDL_25Opa: texture times shade, alpha cut out) (EnItem00_DrawCollectible: gItemDropDL, a
+    # 500-unit square, at scale 0.02 for hearts and 0.03 for the rest).
+    (["gItemDropDL"], 0.02, False, "*", {**DROP_STATE, "seg_tex": {0x08: "gDropRecoveryHeartTex"}}),
+    (["gItemDropDL"], 0.03, False, "*", {**DROP_STATE, "seg_tex": {0x08: "gDropDekuNutTex"}}),
+    (["gItemDropDL"], 0.03, False, "*", {**DROP_STATE, "seg_tex": {0x08: "gDropDekuSeedsTex"}}),
+    (["gItemDropDL"], 0.03, False, "*", {**DROP_STATE, "seg_tex": {0x08: "gDropDekuStickTex"}}),
+    # Gohma's heart container (ItemBHeart: scale 0.4).
+    (["gGiHeartBorderDL"], 0.4, False, "ACTOR_BOSS_GOMA"),
+    (["gGiHeartContainerDL"], 0.4, True, "ACTOR_BOSS_GOMA"),
 ]
 FLAME_FRAMES = 8
 MODEL_ROOM = 15
@@ -156,7 +169,7 @@ DUNGEON_COLLISION = [("object_ydan_objects", "gDTWebFloor", 0.1, "ACTOR_BG_YDAN_
 # Actors dungeon.c places (SceneActor.kind).
 DUNGEON_ACTORS = {"ACTOR_OBJ_SYOKUDAI": 0, "ACTOR_BG_YDAN_SP": 1, "ACTOR_BG_TREEMOUTH": 2, "ACTOR_EN_BOX": 3,
                   "ACTOR_OBJ_SWITCH": 4, "ACTOR_OBJ_LIFT": 5, "ACTOR_BG_YDAN_HASI": 6, "ACTOR_BG_YDAN_MARUTA": 7,
-                  "ACTOR_OBJ_OSHIHIKI": 8, "ACTOR_OBJ_MAKEOSHIHIKI": 9}
+                  "ACTOR_OBJ_OSHIHIKI": 8, "ACTOR_OBJ_MAKEOSHIHIKI": 9, "ACTOR_EN_ITEM00": 10}
 
 
 def needed(need, present):
@@ -497,15 +510,21 @@ class SceneConverter:
     # -- rooms ---------------------------------------------------------------
     def convert_room(self, room_name, room_index):
         files = sorted(self.dir.glob(room_name + "_*_RoomShapeCullable_*_CullableEntries.inc.c"))
-        if not files:
-            raise SystemExit("%s: only cullable room shapes are supported so far" % room_name)
-        text = read_inc(files[0])
-        pat = (r"\{\s*\{\s*" + NUM + r",\s*//\s*x\s*" + NUM + r",\s*//\s*y\s*" + NUM +
-               r",\s*//\s*z\s*\},\s*//\s*boundsSphereCenter\s*" + NUM +
-               r",\s*//\s*boundsSphereRadius\s*(\w+),\s*//\s*opa\s*(\w+),\s*//\s*xlu")
+        if files:
+            text = read_inc(files[0])
+            pat = (r"\{\s*\{\s*" + NUM + r",\s*//\s*x\s*" + NUM + r",\s*//\s*y\s*" + NUM +
+                   r",\s*//\s*z\s*\},\s*//\s*boundsSphereCenter\s*" + NUM +
+                   r",\s*//\s*boundsSphereRadius\s*(\w+),\s*//\s*opa\s*(\w+),\s*//\s*xlu")
+            entries = [(m.group(5), m.group(6)) for m in re.finditer(pat, text)]
+        else:
+            # ROOM_SHAPE_TYPE_NORMAL: opaque and translucent lists, no bounds
+            # (the triangles are regrouped into clusters below anyway).
+            files = sorted(self.dir.glob(room_name + "_*_RoomShapeNormal_*_DListsEntries.inc.c"))
+            if not files:
+                raise SystemExit("%s: room shape not supported" % room_name)
+            entries = re.findall(r"(\w+),\s*//\s*opa\s*(\w+),\s*//\s*xlu", read_inc(files[0]))
         batches = []
-        for m in re.finditer(pat, text):
-            opa, xlu = m.group(5), m.group(6)
+        for opa, xlu in entries:
             for dl, translucent in ((opa, False), (xlu, True)):
                 if dl != "NULL":
                     batches.extend(b for b in self.convert_dl(dl, translucent) if b["verts"])
@@ -694,6 +713,8 @@ SCENE_SEGMENTS = {
     # translucent pass has environment (128, 128, 128, 128), and 0x08 is the
     # entrance texture (the daytime one).
     "ydan": {"scroll": {0x09: 2}, "tex": {0x08: "gDekuTreeDayEntranceTex"}, "xlu_env": 128},
+    # Scene_DrawConfigDekuTreeBoss: 0x08 scrolls slowly.
+    "ydan_boss": {"scroll": {0x08: 2}, "xlu_env": 128},
 }
 
 

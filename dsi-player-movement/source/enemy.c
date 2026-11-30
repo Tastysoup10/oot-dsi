@@ -12,6 +12,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include "enemy.h"
+#include "foe.h"
+#include "sfx.h"
+#include "fx.h"
 #include "gxlist.h"
 #include "scene.h"
 
@@ -90,8 +93,15 @@ static int texture_names[ENEMY_TEXTURE_COUNT];
 static u32 *head_lists[BABA_HEAD_BATCH_COUNT];
 static u32 **part_lists[BABA_PART_COUNT];
 static Baba active[MAX_ACTIVE];
+
+// ---- Shared models (the enemies in foe.c) ----
+static const EnemyModel *models[ENEMY_MODEL_COUNT];
+static EnemyModel baba_model;
+static u32 **model_lists[ENEMY_MODEL_COUNT];          // per model, per batch
+static u32 **model_part_lists[ENEMY_MODEL_COUNT][4];  // per model, per part, per batch
 static int active_count, step_counter;
 static u8 ambient_r = 128, ambient_g = 128, ambient_b = 128;
+static int tint_strength = 256;
 
 static inline u32 pack_normal(int x, int y, int z)
 {
@@ -145,9 +155,34 @@ void enemy_textures_unload(void)
     glDeleteTextures(ENEMY_TEXTURE_COUNT, texture_names);
 }
 
+static int build_model_lists(int m)
+{
+    const EnemyModel *em = models[m];
+    if (!(model_lists[m] = malloc(sizeof(u32 *) * (em->batch_count ? em->batch_count : 1)))) return 0;
+    for (int b = 0; b < em->batch_count; b++)
+        if (!(model_lists[m][b] = build_list(em->vertices, &em->batches[b]))) return 0;
+    for (int pt = 0; pt < em->part_count && pt < 4; pt++) {
+        const EnemyMesh *mesh = &em->parts[pt];
+        if (!(model_part_lists[m][pt] = malloc(sizeof(u32 *) * (mesh->batch_count ? mesh->batch_count : 1))))
+            return 0;
+        for (int b = 0; b < mesh->batch_count; b++)
+            if (!(model_part_lists[m][pt][b] = build_list(mesh->vertices, &mesh->batches[b]))) return 0;
+    }
+    return 1;
+}
+
 int enemy_init(void)
 {
     if (!enemy_textures_load()) return 0;
+    baba_model = (EnemyModel){ baba_limbs, BABA_LIMB_COUNT, BABA_MTX_COUNT, baba_head_vertices, baba_head_batches,
+                               BABA_HEAD_BATCH_COUNT, BABA_HEAD_TRI_COUNT, baba_anims,
+                               sizeof(baba_anims) / sizeof(baba_anims[0]), baba_parts, BABA_PART_COUNT };
+    models[0] = &baba_model;
+    model_lists[0] = head_lists;      // built below
+    for (int m = 1; m < ENEMY_MODEL_COUNT && m - 1 < ENEMY_MODEL_EXTRA_COUNT; m++) {
+        models[m] = &enemy_models_extra[m - 1];
+        if (!build_model_lists(m)) return 0;
+    }
     for (int b = 0; b < BABA_HEAD_BATCH_COUNT; b++)
         if (!(head_lists[b] = build_list(baba_head_vertices, &baba_head_batches[b]))) return 0;
     for (int p = 0; p < BABA_PART_COUNT; p++) {
@@ -234,6 +269,9 @@ static void setup_upright(Baba *b)
 
 static void setup_dying(Baba *b)
 {
+    sfx_play_at(SFX_SWORD_STRIKE, b->pos[0], b->pos[1], b->pos[2]);
+    fx_hit(FX_HIT_WHITE, b->pos[0], b->pos[1], b->pos[2]);
+    sfx_play_at(SFX_BABA_DAMAGE, b->pos[0], b->pos[1], b->pos[2]);
     b->params = 0;
     b->gravity = -0.8f;
     b->vel_y = 4.0f;
@@ -390,6 +428,7 @@ static void baba_act(Baba *b, Player *p, int has_scene)
             if (touch) b->params = 1;
         } else {
             // EnKarebaba_SetupDeadItemDrop: the Deku Stick it leaves.
+            fx_enemy_death(b->pos[0], b->pos[1], b->pos[2]);
             b->scale = 0.03f;
             b->rot_x = (s16)(b->rot_x - 0x4000);
             b->y_offset = 1000.0f;
@@ -408,6 +447,7 @@ static void baba_act(Baba *b, Player *p, int has_scene)
                          p->state != PS_DEAD;
         if (near) {
             if (p->ammo[ITEM_DEKU_STICK] < STICK_MAX) p->ammo[ITEM_DEKU_STICK]++;
+            sfx_play(SFX_GET_ITEM, 110, 64);
             setup_dead(b);
         } else if (b->params == 0) {
             setup_dead(b);
@@ -476,7 +516,7 @@ void enemy_set_scene(int scene)
     active_count = 0;
     for (int i = 0; i < ENEMY_PLACEMENT_COUNT && active_count < MAX_ACTIVE; i++) {
         const EnemyPlacement *pl = &enemy_placements[i];
-        if (pl->scene != scene) continue;
+        if (pl->scene != scene || pl->kind != ENEMY_KIND_KAREBABA) continue;
         Baba *b = &active[active_count++];
         *b = (Baba){ .place = pl };
         b->home[0] = b->pos[0] = pl->x;
@@ -497,6 +537,7 @@ void enemy_set_scene(int scene)
         b->prev = b->cur;
     }
     step_counter = 0;
+    foe_set_scene(scene, enemy_placements, ENEMY_PLACEMENT_COUNT);
 }
 
 void enemy_step(Player *p, int has_scene)
@@ -514,11 +555,13 @@ void enemy_step(Player *p, int has_scene)
         }
         touch_link(b, p);
     }
+    foe_step(p, has_scene);
 }
 
 int enemy_attention_get(int i, float *x, float *y, float *z, float *focus_y, int *range)
 {
-    if (i < 0 || i >= active_count) return 0;
+    if (i >= active_count) return foe_attention_get(i - active_count, x, y, z, focus_y, range);
+    if (i < 0) return 0;
     const Baba *b = &active[i];
     *x = b->home[0];
     *y = b->home[1];
@@ -708,16 +751,153 @@ int enemy_draw(float ex, float ey, float ez, float fx, float fy, float fz)
     }
     qsort(order, n, sizeof(order[0]), by_distance);
     int sent = 0;
+    const int room = n ? enemy_poly_room() : 0;
     for (int i = 0; i < n; i++) {
-        while (GFX_STATUS & (1 << 27)) {}
-        int polys = 0, verts = 0;
-        glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
-        glGetInt(GL_GET_VERTEX_RAM_COUNT, &verts);
-        if (polys + 80 > POLYGON_BUDGET || verts + 280 > VERTEX_BUDGET) break;
+        if (sent + 80 > room) break;
         sent += draw_baba(order[i], t);
     }
+    sent += foe_draw(ex, ey, ez, fx, fy, fz, t);
     glBindTexture(0, 0);
     return sent;
+}
+
+// ---- Shared model API ------------------------------------------------------------
+
+int enemy_model_frames(int model, int anim)
+{
+    if (model < 0 || model >= ENEMY_MODEL_COUNT || !models[model] || anim < 0 || anim >= models[model]->anim_count)
+        return 1;
+    return models[model]->anims[anim].frames;
+}
+
+void enemy_model_sample(int model, int anim, float frame, s16 *pose)
+{
+    const EnemyModel *em = models[model];
+    const NpcAnim *a = &em->anims[anim];
+    const int stride = (em->limb_count + 1) * 3;
+    int f0 = (int)frame;
+    if (f0 < 0) f0 = 0;
+    f0 %= a->frames;
+    const int f1 = (f0 + 1) % a->frames;
+    const int t = (int)((frame - (int)frame) * 256.0f);
+    const s16 *p0 = a->data + f0 * stride, *p1 = a->data + f1 * stride;
+    for (int i = 0; i < 3; i++) pose[i] = p0[i] + (((p1[i] - p0[i]) * t) >> 8);
+    for (int i = 3; i < stride; i++) pose[i] = (s16)(p0[i] + (((s16)(p1[i] - p0[i]) * t) >> 8));
+}
+
+static void build_limbs(const EnemyModel *em, int limb, const s16 *pose)
+{
+    while (limb != LIMB_DONE) {
+        const LinkLimb *l = &em->limbs[limb];
+        glPushMatrix();
+        if (limb == 0) glTranslatef32(pose[0], pose[1], pose[2]);
+        else glTranslatef32(l->x, l->y, l->z);
+        const s16 *rot = &pose[3 + limb * 3];
+        glRotateZi(rot[2] >> 1);
+        glRotateYi(rot[1] >> 1);
+        glRotateXi(rot[0] >> 1);
+        if (l->mtx >= 0) glStoreMatrix(LINK_MTX_SLOT_BASE + l->mtx);
+        if (l->child != LIMB_DONE) build_limbs(em, l->child, pose);
+        glPopMatrix(1);
+        limb = l->sibling;
+    }
+}
+
+// Draw batches with a tint: ENEMY_TINT_RED / BLUE replace the lit colour
+// (Actor_SetColorFilter); unlit batches keep their vertex colours.
+static void draw_batches(u32 *const *lists, const LinkBatch *batches, int count, int tint)
+{
+    for (int i = 0; i < count; i++) {
+        const LinkBatch *batch = &batches[i];
+        if (batch->texture >= 0) {
+            glBindTexture(0, texture_names[batch->texture]);
+            glTexParameter(0, TEXGEN_TEXCOORD | batch->tex_flags);
+        } else {
+            glBindTexture(0, 0);
+        }
+        u32 fmt = POLY_ALPHA(31) | POLY_CULL_BACK | POLY_FOG;
+        if (batch->lit) {
+            int r = batch->r, g = batch->g, b = batch->b;
+            int tr = r, tg = g, tb = b;
+            if (tint == ENEMY_TINT_RED) { tr = 255; tg = g >> 2; tb = b >> 2; }
+            else if (tint == ENEMY_TINT_BLUE) { tr = r >> 2; tg = g >> 1; tb = 255; }
+            else if (tint == ENEMY_TINT_GOLD) { tr = 255; tg = 200; tb = 60; }
+            // The colour filter fades out at its end (tint_strength, 0-256).
+            const int k = tint == ENEMY_TINT_GOLD ? 256 : tint_strength;
+            r += ((tr - r) * k) >> 8;
+            g += ((tg - g) * k) >> 8;
+            b += ((tb - b) * k) >> 8;
+            glMaterialf(GL_AMBIENT, RGB15((r * ambient_r) >> 11, (g * ambient_g) >> 11, (b * ambient_b) >> 11));
+            glMaterialf(GL_DIFFUSE, RGB15(r >> 3, g >> 3, b >> 3));
+            fmt |= POLY_FORMAT_LIGHT0 | POLY_FORMAT_LIGHT1;
+        }
+        glPolyFmt(fmt);
+        glCallList(lists[i]);
+    }
+}
+
+void enemy_set_tint_strength(int k) { tint_strength = k < 0 ? 0 : k > 256 ? 256 : k; }
+
+int enemy_model_draw(int model, const s16 *pose, int tint)
+{
+    const EnemyModel *em = models[model];
+    if (!em || !model_lists[model]) return 0;
+    build_limbs(em, 0, pose);
+    draw_batches(model_lists[model], em->batches, em->batch_count, tint);
+    return em->tri_count;
+}
+
+int enemy_model_draw_part(int model, int part, int tint)
+{
+    const EnemyModel *em = models[model];
+    if (!em || part < 0 || part >= em->part_count || part >= 4) return 0;
+    u32 **lists = model == 0 ? part_lists[part] : model_part_lists[model][part];
+    if (!lists) return 0;
+    glStoreMatrix(LINK_MTX_SLOT_BASE);
+    draw_batches(lists, em->parts[part].batches, em->parts[part].batch_count, tint);
+    return em->parts[part].tri_count;
+}
+
+int enemy_weapon_hits(const PlayerWeapon *w, const float c[3], float r, float h)
+{
+    return weapon_hits(w, c, r, h);
+}
+
+static int last_polygons = 2048;
+void enemy_note_polygons(int polygons) { last_polygons = polygons; }
+
+int enemy_poly_room(void)
+{
+    // With room to spare last frame, there is no need to wait for the
+    // geometry engine to catch up to read the count.
+    if (last_polygons < 1400) return 2048 - last_polygons;
+    while (GFX_STATUS & (1 << 27)) {}
+    int polys = 0, verts = 0;
+    glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
+    glGetInt(GL_GET_VERTEX_RAM_COUNT, &verts);
+    const int by_verts = (VERTEX_BUDGET - verts) / 3;
+    const int left = POLYGON_BUDGET - polys;
+    return left < by_verts ? left : by_verts;
+}
+
+int enemy_room_budget_ok(int polys_needed)
+{
+    while (GFX_STATUS & (1 << 27)) {}
+    int polys = 0, verts = 0;
+    glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
+    glGetInt(GL_GET_VERTEX_RAM_COUNT, &verts);
+    return polys + polys_needed <= POLYGON_BUDGET && verts + polys_needed * 3 <= VERTEX_BUDGET;
+}
+
+int enemy_karebaba_alive_in_room(int scene, int room)
+{
+    for (int i = 0; i < active_count; i++) {
+        const Baba *b = &active[i];
+        if (b->place->scene == scene && b->place->room == room && b->action != BABA_DEAD &&
+            b->action != BABA_ITEM && b->action != BABA_REGROW && b->action != BABA_DYING)
+            return 1;
+    }
+    return 0;
 }
 
 #else  // no generated enemies
@@ -740,5 +920,16 @@ int enemy_attention_get(int i, float *x, float *y, float *z, float *focus_y, int
     (void)i; (void)x; (void)y; (void)z; (void)focus_y; (void)range;
     return 0;
 }
+int enemy_model_frames(int model, int anim) { (void)model; (void)anim; return 1; }
+void enemy_model_sample(int model, int anim, float frame, s16 *pose) { (void)model; (void)anim; (void)frame; (void)pose; }
+int enemy_model_draw(int model, const s16 *pose, int tint) { (void)model; (void)pose; (void)tint; return 0; }
+int enemy_model_draw_part(int model, int part, int tint) { (void)model; (void)part; (void)tint; return 0; }
+int enemy_room_budget_ok(int polys_needed) { (void)polys_needed; return 1; }
+void enemy_set_tint_strength(int k) { (void)k; }
+int enemy_poly_room(void) { return 0; }
+void enemy_note_polygons(int polygons) { (void)polygons; }
+int enemy_weapon_hits(const PlayerWeapon *w, const float c[3], float r, float h)
+{ (void)w; (void)c; (void)r; (void)h; return 0; }
+int enemy_karebaba_alive_in_room(int scene, int room) { (void)scene; (void)room; return 0; }
 
 #endif

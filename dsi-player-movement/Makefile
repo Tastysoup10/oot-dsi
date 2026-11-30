@@ -17,4 +17,4 @@ NITROFSDIR := nitrofs
 include $(BLOCKSDS)/sys/default_makefiles/rom_arm9/Makefile
 
 # Rebuild the ROM when a converted scene or song changes.
-$(ROM): $(wildcard nitrofs/scenes/*.bin) $(wildcard nitrofs/music/*.bin)
+$(ROM): $(wildcard nitrofs/scenes/*.bin) $(wildcard nitrofs/music/*.bin) $(wildcard nitrofs/sfx/*.bin)

@@ -63,7 +63,7 @@ Everything below is native DS code (not emulation), tested on DSi hardware. Game
   - the first enemy, the Withered Deku Baba, with the sword's hit detection and enemy Z-targeting
   - the pause menu: Select Item, Map, Quest Status and Equipment, turning around the box as in the game
   - the Fairy Ocarina: free play with the game's notes and sound, the staff, and the twelve songs recognised and played back
-  - the Deku Tree, the first dungeon: all 12 rooms with room-by-room drawing and texture loading, sliding doors and their bars, torches, lighting a Deku Stick, burning and breaking the webs, treasure chests, floor and eye switches, its moving platforms and push blocks, and its music (enemies and Gohma come later)
+  - the Deku Tree, the first dungeon: all 12 rooms with room-by-room drawing and texture loading, sliding doors and their bars, torches, lighting a Deku Stick, burning and breaking the webs, treasure chests, floor and eye switches, its moving platforms and push blocks, its enemies, Gohma and the way out with the Kokiri's Emerald, and its music
   - the Fairy Slingshot, aimed in first person
   - OOT's `Camera_Normal1` camera and the `Camera_KeepOn1` lock-on camera, with camera collision
   - the townspeople, talking to them, and reading signs, with the game's text box

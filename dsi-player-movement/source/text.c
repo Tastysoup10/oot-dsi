@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "text.h"
+#include "sfx.h"
 #include "scene.h"
 
 #if __has_include("text_model.h")
@@ -244,12 +245,13 @@ void text_update(u16 down)
         }
         dirty = 1;
     } else if (choice_count) {
-        if (down & KEY_UP) { choice = (choice + choice_count - 1) % choice_count; dirty = 1; }
-        if (down & KEY_DOWN) { choice = (choice + 1) % choice_count; dirty = 1; }
-        if (down & KEY_A) { close_box(); return; }   // the speaker's reaction is not handled yet
+        if (down & KEY_UP) { choice = (choice + choice_count - 1) % choice_count; dirty = 1; sfx_play(SFX_CURSOR, 100, 64); }
+        if (down & KEY_DOWN) { choice = (choice + 1) % choice_count; dirty = 1; sfx_play(SFX_CURSOR, 100, 64); }
+        if (down & KEY_A) { sfx_play(SFX_DECIDE, 110, 64); close_box(); return; }   // the speaker's reaction is not handled yet
     } else if (end_kind == END_DELAY || end_kind == END_FADE) {
         if (++timer >= end_arg * 3) advance();       // 20 Hz frames
     } else if (down & (KEY_A | KEY_B)) {
+        sfx_play(SFX_MESSAGE, 100, 64);     // NA_SE_SY_MESSAGE_PASS
         advance();
     }
     if (!active) return;

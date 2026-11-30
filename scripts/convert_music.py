@@ -21,7 +21,7 @@ The generated header contains Nintendo's game data: it is gitignored and must
 never be committed. This script contains no game data.
 
 Usage:
-  python scripts/convert_music.py [--extracted extracted/ntsc-1.2] [--seq 60,28]
+  python scripts/convert_music.py [--extracted extracted/ntsc-1.2] [--seq 60,28,27]
       [--out dsi-player-movement/source/music_model.h]
 """
 import argparse
@@ -479,9 +479,40 @@ def load_soundfont(audio, font_index):
             "range_lo": note_number(inst.get("RangeLo")) if inst.get("RangeLo") else -1,
             "range_hi": note_number(inst.get("RangeHi")) if inst.get("RangeHi") else 128,
         }
-    if root.find("Drums") is not None and len(root.find("Drums")):
-        print("warning: soundfont has drums, which are not converted yet", file=sys.stderr)
+    # Drums (program 127): a note picks the drum whose range holds it, which
+    # plays at its own fixed pitch (its tuning alone, whatever the note). That
+    # is the pitch an instrument with the drum's base note has on middle C
+    # (note 39, where gPitchFrequencies is 1), so each drum becomes program
+    # DRUM_PROGRAM + k and its notes are played as middle C.
+    drums = root.find("Drums")
+    for k, d in enumerate(drums.findall("Drum") if drums is not None else []):
+        instruments[DRUM_PROGRAM + k] = {
+            "env": d.get("Envelope"),
+            "release": int(d.get("Release", envelopes[d.get("Envelope")][0])),
+            "normal": (d.get("Sample"), d.get("BaseNote")),
+            "low": None, "high": None, "range_lo": -1, "range_hi": 128,
+            "drum_range": (note_number(d.get("NoteStart")), note_number(d.get("NoteEnd"))),
+        }
     return envelopes, instruments, sample_files
+
+
+DRUM_PROGRAM = 128
+DRUM_NOTE = 39
+
+
+def map_drums(events, instruments):
+    """Program 127 notes -> the drum instruments (see load_soundfont)."""
+    out = []
+    for e in events:
+        if e[1] == "note" and e[6] == 127:
+            semitone = e[3]
+            prog = next((p for p, ins in instruments.items()
+                         if "drum_range" in ins and ins["drum_range"][0] <= semitone <= ins["drum_range"][1]), None)
+            if prog is None:
+                continue
+            e = e[:3] + (DRUM_NOTE,) + e[4:6] + (prog,)
+        out.append(e)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +579,7 @@ def song_section(song, seq_index, events, loop, end_tick, envelopes, instruments
     env_names = sorted({instruments[i]["env"] for i in used_instr})
     env_index = {n: k for k, n in enumerate(env_names)}
     inst_lines = []
-    inst_map = [-1] * 128
+    inst_map = [-1] * 256
     for k, prog in enumerate(used_instr):
         ins = instruments[prog]
         inst_map[prog] = k
@@ -688,7 +719,7 @@ def write_header(path, seqs):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--extracted", default="extracted/ntsc-1.2")
-    ap.add_argument("--seq", default="60,28",
+    ap.add_argument("--seq", default="60,28,27",
                     help="comma-separated sequence numbers, in music.h's MUSIC_SONG_* order "
                          "(60 = Kokiri Forest, 28 = Inside the Deku Tree)")
     ap.add_argument("--out", default="dsi-player-movement/source/music_model.h")
@@ -707,6 +738,7 @@ def main():
         interp = Interpreter(data)
         events, loop, end_tick = interp.run()
         envelopes, instruments, sample_files = load_soundfont(audio, font)
+        events = map_drums(events, instruments)
         text, init, samples, blob = song_section(k, seq, events, loop, end_tick, envelopes, instruments,
                                                  sample_files)
         out = Path(args.nitrofs) / "music" / ("song%d.bin" % k)

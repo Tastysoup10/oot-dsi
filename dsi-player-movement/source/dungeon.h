@@ -31,6 +31,8 @@ enum {
     DUNGEON_MODEL_SEED,
     DUNGEON_MODEL_LIFT, DUNGEON_MODEL_SLIDING_PLATFORM, DUNGEON_MODEL_RISING_PLATFORMS, DUNGEON_MODEL_WATER_PLANE,
     DUNGEON_MODEL_FALLING_LADDER, DUNGEON_MODEL_SPIKE_LOG, DUNGEON_MODEL_PUSH_BLOCK,
+    DUNGEON_MODEL_DROP_HEART, DUNGEON_MODEL_DROP_NUTS, DUNGEON_MODEL_DROP_SEEDS, DUNGEON_MODEL_DROP_STICK,
+    DUNGEON_MODEL_HEART_CONTAINER_BORDER, DUNGEON_MODEL_HEART_CONTAINER,
     DUNGEON_MODEL_FLAME,
 };
 #define DUNGEON_FLAME_FRAMES 8
@@ -65,6 +67,13 @@ int dungeon_has_compass(void);
 
 // A line about the platforms for the bottom screen (tests).
 void dungeon_debug(char *out, int size);
+
+// Collectibles (EnItem00): a recovery heart, 5 Deku Nuts, 5 Deku Seeds, a Deku Stick.
+enum { DROP_HEART, DROP_NUTS, DROP_SEEDS, DROP_STICK };
+void dungeon_spawn_drop(int kind, float x, float y, float z);
+// Room clear flags (Flags_GetClear / Flags_SetClear), kept for the visit.
+int dungeon_room_cleared(int room);
+void dungeon_set_room_cleared(int room);
 void dungeon_test_set_flag(int flag);   // tests: set a switch flag (before placing the actors again)
 
 // Draw the shown rooms' actors, the flying seeds, the item Link holds up and

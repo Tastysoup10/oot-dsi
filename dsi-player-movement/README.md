@@ -145,9 +145,21 @@ Not converted yet: the skybox (the characters are in [Optional: townspeople](#op
   - The compass room's floor switch raises the three platforms across the gap (`BgYdanHasi`, 120 up for 260 frames, then back down).
   - Room 5: the platform sliding to and fro on the water (165 either way, bobbing), the spinning spiked log that knocks Link back, and the underwater switch that lowers the water 47 for 600 frames.
 - **Push blocks** (`ObjOshihiki`): walking into a block's side pushes it 20 units at a time (A climbs it instead); it stops at walls, steps onto slightly higher floor, and falls when pushed off an edge. The basement's block (`ObjMakeoshihiki`) stays put once it has landed where it belongs.
+- **Enemies** (`foe.c`, with the models in `enemy.c`), from the decompilation, acting once per game frame in the rooms being shown (leaving a room and coming back brings them back, as in the game):
+  - Deku Babas (`EnDekubaba`): rise out of the ground when Link comes within 200, chomp, lunge; a hit while they rear up stuns them upright and opens the stem to the sword. Killed from the head they shrink away and drop Deku Nuts; cut at the stem the head flies off and leaves a Deku Stick.
+  - Skulltulas (`EnSt`): drop on their thread when Link comes under them, turn their back to him and their face in turn; the face is a hard shield that makes them sway; two hits on the back and they tumble over. Touching one costs half a heart and a big knockback.
+  - Skullwalltulas and Gold Skulltulas (`EnSw`): on the walls; a Skullwalltula dashes at Link while he climbs near it. A Gold Skulltula leaves a token to collect.
+  - Deku Scrubs (`EnHintnuts`, `EnNutsball`): come up out of their flowers and spit nuts; the Deku Shield bounces a nut back. Hit with their own nut they give up, run about and talk (a hint and a recovery heart). The basement's three must be hit in their order, or they all dive back in.
+  - Gohma Larvae (`EnGoma`): eggs on the ceiling drop when Link stands under them and hatch; the larvae chase him and jump at him.
+  - A Deku Nut's flash stuns them; Slingshot seeds hit them.
+- **Drops** (`EnItem00`): recovery hearts, Deku Nuts, Deku Seeds and Deku Sticks pop out of beaten enemies, last 15 seconds, and are collected by touching them; the hearts placed in the dungeon are there too.
+- **Room-clear doors** lock until the room's enemies are beaten (the scrub puzzle clears the basement).
+- **Gohma** (`boss.c`, `BossGoma`), in her chamber (`ydan_boss`, past the scrub puzzle): she waits on the ceiling, drops in front of Link and her battle theme starts. On the floor she stalks him and rears up to strike, her eye turning red; a Slingshot seed (or a Deku Nut's flash) in the red eye stuns her, and then the sword hurts her (10 health: a slash 1, the jump attack 2). Recovered, she backs off, climbs the wall and lays three eggs from the ceiling that hatch into Gohma Larvae; when they are beaten she drops down again. A seed in her eye while she gets ready to lay brings her crashing down. She shuts her eye when Link fires unless it is red. Beaten, she fades away (her death cutscene is shortened), leaving a Heart Container and the blue warp, which takes Link out to the Deku Tree and the Kokiri's Emerald (a message here, without the cutscene).
+- **Sound effects** (`sfx.c`): 50 of the game's own effects, rendered from their channel scripts in sequence 0 (`scripts/convert_sfx.py`: notes, rests, pitch slides, envelopes and release on soundfonts 0 and 1, the synthesised waves, and the recorded clips; vibrato, filters and reverb are not reproduced) into 4-bit ADPCM that the DS sound hardware plays (256 KiB, kept in memory). Link: sword swings and his yell, drawing the sword, hits, the shield, his damage cry, jumps, rolls, footsteps, the Slingshot, Deku Nuts, a stick breaking. The world: doors, chests, floor and eye switches, torches, pickups, the puzzle chime when bars lift, messages, the pause menu, the low-health alarm. Enemies: the Deku Babas, Skulltulas, Deku Scrubs, Gohma Larvae and Gohma. Link's voices pick one of the game's recordings at random. Effects in the world get quieter with distance and pan by their side of the camera. The music keeps 12 of the 16 hardware channels; effects get the other 4.
+- **Hit effects** (`fx.c`): the game's soft-sprite effects, as camera-facing quads: the burst where the sword lands (`EffectSsHitMark`, white; the metal kind on a Skulltula's armoured face and on the Deku Shield), the blue flame an enemy dies in (`EffectSsDeadDb`), and dust from rolls and landings (`EffectSsDust`). Their textures become the DS's translucent paletted format (`scripts/convert_fx.py`), each kind with a palette from the game's dark colour to its bright one. Enemies' red and blue flashes now fade out over their last 8 frames. Not reproduced: the textures' smoothing (the DS draws them without filtering), and the hit marks' colour shifting as they fade.
 - **Switch and treasure flags** are kept while Link is in the dungeon, so burnt webs stay gone and opened chests stay open.
 
-Not done yet: the enemies (Skulltulas, Deku Babas, Deku Scrubs, Gohma Larvae, Gohma); Link's pushing animation (he walks into the block) and the falling platform's fragments; showing the map and compass (they are collected, but the pause menu's map page still shows Kokiri Forest); the Slingshot hitting enemies, and aiming it while Z-targeting; the chest-opening fanfare and sound effects; the bounce of a floor web Link walks on; the boss room (its exit does nothing); Navi's hints, the grass, and the torches' light.
+Not done yet: the cutscenes (Gohma's entrance camera, her title card and death, the Deku Tree's farewell); Navi's enemy notes; Link's pushing animation (he walks into the block) and the falling platform's fragments; showing the map and compass (they are collected, but the pause menu's map page still shows Kokiri Forest); aiming the Slingshot while Z-targeting; the chest-opening fanfare; the bounce of a floor web Link walks on; Navi's hints, the grass, and the torches' light.
 
 ### Buildings
 
@@ -284,6 +296,12 @@ This writes `source/hud_model.h` (gitignored). Without it the HUD is not drawn a
 Generate the enemies from the repository root:
 
 `python scripts/convert_enemies.py`
+
+`python scripts/convert_fx.py` converts the hit effects' textures to `source/fx_model.h`.
+
+`python scripts/convert_sfx.py` renders the sound effects listed in `source/sfx.h` to `nitrofs/sfx/sfx.bin` (it reads sequence 0's disassembly from the decompilation checkout, `../oot-reference` by default; `--wav-dir DIR` also writes each one as a WAV to listen to).
+
+`python scripts/convert_boss.py` converts Gohma (`object_goma`) to `source/boss_model.h`; `convert_music.py` now also writes her battle theme (`Sequence_27`, with its drums), and `convert_scene.py` her chamber (`dungeons/ydan_boss`).
 
 This writes `source/enemy_model.h` (gitignored) with the Deku Baba head (its skeleton, jaws and chomp animation), the stem segments, the leaves, the Deku Stick it drops, and the five Withered Deku Babas (`EnKarebaba`) in the Deku Tree's meadow (Kokiri Forest's daytime layer). Without it there are no enemies.
 
@@ -425,6 +443,13 @@ The first status line shows DS/DSi mode, CPU time per frame, fps, and the number
 - `AUTOPLAY_TEST=24` stands on the compass room's floor switch and watches the platforms rise
 - `AUTOPLAY_TEST=25` pushes room 5's block south
 - `AUTOPLAY_TEST=26` pushes the basement's block along its ledge until it drops into the water
+- `AUTOPLAY_TEST=27` fights a Deku Baba in the main hall
+- `AUTOPLAY_TEST=28` waits under room 5's Skulltula and strikes its back when it turns
+- `AUTOPLAY_TEST=29` looks at the Gold Skulltula on room 3's bars
+- `AUTOPLAY_TEST=30` faces the basement's three Deku Scrubs with the shield up
+- `AUTOPLAY_TEST=31` stands under the Gohma eggs
+- `AUTOPLAY_TEST=32` waits in Gohma's chamber while she comes down (`AUTOPLAY_SUB=1`: shoots her red eye and slashes her; `AUTOPLAY_SUB=2`: she starts on 1 health, then the Heart Container and the blue warp)
+- `AUTOPLAY_TEST=33` goes through the basement's door down the corridor into her chamber
 
 ## Build and test
 
@@ -440,4 +465,4 @@ Tested on DSi hardware with the generated headers: the controls, camera and came
 - Enemies other than the Withered Deku Baba, the hostile lock-on's stances and battle camera, and enemy effects
 - Navi, and the lock-on and other sound effects
 - The skybox, and cuttable grass and bushes
-- The Deku Tree's enemies and boss (see [The Deku Tree](#the-deku-tree)), and areas beyond Kokiri Forest, its buildings and the Deku Tree
+- The Deku Tree's boss, Gohma (see [The Deku Tree](#the-deku-tree)), and areas beyond Kokiri Forest, its buildings and the Deku Tree

@@ -25,6 +25,8 @@ void projectiles_update(Player *p, int has_scene);
 
 // Screen flash from a Deku Nut bursting: 0 (none) to 16 (white).
 int projectiles_flash(void);
+// A Deku Nut burst this step: everything near enough is stunned (actorCtx.unk_02).
+int projectiles_nut_burst(void);
 
 // Draw at world scale `world_to_ds`; eye is the camera position (billboards).
 void projectiles_draw(const float eye[3], float world_to_ds);

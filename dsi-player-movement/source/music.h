@@ -53,7 +53,9 @@ typedef struct {
     const MusicEnvelope *envelopes;
 } MusicSong;
 
-enum { MUSIC_SONG_KOKIRI_FOREST, MUSIC_SONG_DEKU_TREE };
+enum { MUSIC_SONG_KOKIRI_FOREST, MUSIC_SONG_DEKU_TREE, MUSIC_SONG_BOSS };
+// No music (the song is freed).
+#define MUSIC_SONG_NONE (-1)
 
 int music_available(void);
 void music_start(void);
